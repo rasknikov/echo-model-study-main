@@ -91,10 +91,14 @@ Comparação do impacto de `permanent_heads=1` ($\gamma \equiv 1.0$ na cabeça 0
 - Integrado em `echo/config.py`, `echo/training/loop.py`, `scripts/train_echo.py` (`--model-version v3`, `--permanent-heads`, `--chunk-size`, `--niah-eval`) e `benchmark/echo_vs_transformer_stress.py` (`--mode v3` / `--mode all_v3`), preservando o Echo v2 intacto (`tests/test_echo_v3_integration.py`).
 - Bateria completa de diagnósticos pré-treino (Capacidade, Overwrite, Streaming $O(1)$, Estabilidade até `T=16.384` e Ablação `permanent_heads`) documentada em `benchmark/ECHO_V3_DIAGNOSTICS.md` (`benchmark/pretrain_diagnostics_v3.py`).
 
-### Passo 3 (PRÓXIMO): Treino Completo em GPU (ex.: Google Colab T4 / L4)
-- Escalar o `EchoV3LLM` (`d_model=256–512`, `depth=6–8`, `head_dim>=32`, `permanent_heads=1` para `4` cabeças ou `1–2` para `8` cabeças) em dataset maior (Shakespeare completo, TinyStories ou OpenWebText-subset) e medir:
-  - Curva de Val Loss / Perplexidade vs. Transformer em múltiplos comprimentos de contexto (`T=512, 2048, 8192`).
-  - Uso real de VRAM e tokens/s na geração autoregressiva longa.
+### Passo 3 (CONCLUÍDO ✅): Treino Completo em GPU (Google Colab T4, TinyStories, ~31.5M params)
+- Executado em `scripts/train_colab_t4_tinystories.py` e `notebooks/echo_v3_colab_t4.ipynb` (param-matched: **Echo v3 `31.75M`** vs. **Transformer `31.43M`**, `32.8M` tokens, GPT-2 BPE 50K, `fp16` AMP com WY em `fp32`).
+- **Resultado TinyStories (`T=512`):** Echo v3 venceu o Transformer em todos os checkpoints — **`Val Loss = 1.966` (`PPL = 7.14`)** vs. **`Val Loss = 2.110` (`PPL = 8.25`)** do Transformer (**`-13.5%` PPL**).
+- **Stress Benchmark T4 (`T=4096`, 6 camadas):** Echo v3 usou **metade da VRAM** (`4.12 GB` vs. `8.21 GB`; `4.22×` menos na atenção isolada) e foi **`10.6×` mais rápido que o Echo v2** (`1.15s` vs. `12.22s`).
+- Relatório completo e gráfico em `benchmark/ECHO_V3_GPU_T4_RESULTS.md` (`benchmark/colab_t4_curves.png`).
+
+### Passo 4 (PRÓXIMO — Opcional): Kernel Triton/CUDA Fundido & Contexto Longo (`T=2048–8192`)
+- Fundir o WY chunkwise em Triton (ou `torch.compile`) para eliminar o overhead de ativações em `T=512` e escalar o treino para `T=2048–4096` em GPU.
 
 ---
 
