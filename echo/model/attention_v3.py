@@ -129,91 +129,104 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         S_im: torch.Tensor,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """
-        Chunkwise Parallel Forward via WY Representation.
-        Mathematically equivalent to `_forward_recurrent`, replacing the T-step
-        token loop with N = ceil(T / C) chunk steps and batched matmuls.
-        Runs internal log-cumsum and triangular solve in float32 for AMP safety.
+        Chunkwise Parallel Forward via WY Representation (Mixed-Precision Tensor Core Optimized).
+        - Big GEMMs (K@K^T, Q@K^T, W@S, GQ@S, M@delta, K_end@delta) run in `orig_dtype`
+          (fp16/bf16 Tensor Cores under AMP) for maximum throughput and 2x lower activation RAM.
+        - Numerically sensitive ops (log-cumsum, decays, triangular solve, and state S
+          accumulation) run in float32 for exact AMP stability.
         """
         orig_dtype = v.dtype
         B, T, H, d = v.shape
         C = min(self.chunk_size, T)
         pad_len = (C - (T % C)) % C
 
-        with torch.amp.autocast(device_type=v.device.type, enabled=False):
-            # Isometric real embedding in fp32: C^d -> R^{2d}
-            K = torch.cat([k_re.float(), k_im.float()], dim=-1).transpose(1, 2)  # (B, H, T, 2d)
-            Q = torch.cat([q_re.float(), q_im.float()], dim=-1).transpose(1, 2)  # (B, H, T, 2d)
-            V = v.float().transpose(1, 2)                                        # (B, H, T, d)
-            g = gamma.float().transpose(1, 2)                                    # (B, H, T)
-            b = beta.float().transpose(1, 2)                                     # (B, H, T)
-            S = torch.cat([S_re.float(), S_im.float()], dim=2)                   # (B, H, 2d, d)
+        # Keep K, Q, V in orig_dtype for Tensor Core GEMMs
+        K = torch.cat([k_re, k_im], dim=-1).transpose(1, 2)  # (B, H, T, 2d)
+        Q = torch.cat([q_re, q_im], dim=-1).transpose(1, 2)  # (B, H, T, 2d)
+        V = v.transpose(1, 2)                                # (B, H, T, d)
 
+        if pad_len > 0:
+            K = F.pad(K, (0, 0, 0, pad_len))
+            Q = F.pad(Q, (0, 0, 0, pad_len))
+            V = F.pad(V, (0, 0, 0, pad_len))
+
+        T_pad = T + pad_len
+        N = T_pad // C
+
+        K = K.reshape(B, H, N, C, 2 * d)
+        Q = Q.reshape(B, H, N, C, 2 * d)
+        V = V.reshape(B, H, N, C, d)
+
+        # Tensor Core GEMMs in orig_dtype
+        KK = torch.matmul(K, K.transpose(-1, -2))            # (B, H, N, C, C)
+        QK = torch.matmul(Q, K.transpose(-1, -2))            # (B, H, N, C, C)
+
+        with torch.amp.autocast(device_type=v.device.type, enabled=False):
+            g = gamma.float().transpose(1, 2)                # (B, H, T)
+            b = beta.float().transpose(1, 2)                 # (B, H, T)
             if pad_len > 0:
-                K = F.pad(K, (0, 0, 0, pad_len))
-                Q = F.pad(Q, (0, 0, 0, pad_len))
-                V = F.pad(V, (0, 0, 0, pad_len))
                 g = F.pad(g, (0, pad_len), value=1.0)
                 b = F.pad(b, (0, pad_len), value=0.0)
-
-            T_pad = T + pad_len
-            N = T_pad // C
-
-            K = K.reshape(B, H, N, C, 2 * d)
-            Q = Q.reshape(B, H, N, C, 2 * d)
-            V = V.reshape(B, H, N, C, d)
             g = g.reshape(B, H, N, C)
             b = b.reshape(B, H, N, C)
 
-            # Cumulative log-decays inside each chunk (all exponents <= 0, overflow-free)
+            # Cumulative log-decays in fp32 (all exponents <= 0, overflow-free)
             log_g = torch.log(g.clamp(min=1e-7))
-            cs = torch.cumsum(log_g, dim=-1)                     # (B, H, N, C)
-            cs_prev = F.pad(cs[..., :-1], (1, 0), value=0.0)     # cs_{i-1} with cs_{-1} = 0
-            G = torch.exp(cs)                                    # (B, H, N, C)
-            G_prev = torch.exp(cs_prev)                          # (B, H, N, C)
+            cs = torch.cumsum(log_g, dim=-1)                 # (B, H, N, C)
+            cs_prev = F.pad(cs[..., :-1], (1, 0), value=0.0)
+            G = torch.exp(cs)                                # (B, H, N, C)
+            G_prev = torch.exp(cs_prev)                      # (B, H, N, C)
 
-            # Strictly lower-triangular WY system: (I + A) Delta = b*V - (b*G_prev*K) S_init
+            # Strictly lower-triangular WY system in fp32: (I + A) [U, W] = [b*V, b*G_prev*K]
             tril_strict = torch.tril(
                 torch.ones(C, C, device=K.device, dtype=torch.bool), diagonal=-1
             )
             diff_A = cs_prev.unsqueeze(-1) - cs.unsqueeze(-2)
             decay_A = torch.exp(diff_A.masked_fill(~tril_strict, 0.0)).masked_fill(~tril_strict, 0.0)
             del diff_A, tril_strict
-            KK = torch.matmul(K, K.transpose(-1, -2))            # (B, H, N, C, C)
-            L = torch.eye(C, device=K.device, dtype=torch.float32) + (b.unsqueeze(-1) * decay_A * KK)
+            L = torch.eye(C, device=K.device, dtype=torch.float32) + (
+                b.unsqueeze(-1) * decay_A * KK.float()
+            )
             del decay_A, KK
 
-            # Solve (I + A) [U, W] = [b*V, b*G_prev*K] in parallel across all chunks
-            rhs = torch.cat([b.unsqueeze(-1) * V, (b * G_prev).unsqueeze(-1) * K], dim=-1)
+            rhs = torch.cat(
+                [b.unsqueeze(-1) * V.float(), (b * G_prev).unsqueeze(-1) * K.float()], dim=-1
+            )
             del V, b, G_prev
             sol = torch.linalg.solve_triangular(L, rhs, upper=False, unitriangular=True)
             del L, rhs
-            U, W = sol.split([d, 2 * d], dim=-1)                 # (B, H, N, C, d), (B, H, N, C, 2d)
-            del sol
+            U_f, W_f = sol.split([d, 2 * d], dim=-1)
+            U = U_f.to(orig_dtype)
+            W = W_f.to(orig_dtype)
+            del sol, U_f, W_f
 
-            # Precompute intra-chunk output matrix M and inter-chunk transition weights
+            # Intra-chunk output matrix M & inter-chunk transition weights
             tril_incl = torch.tril(
                 torch.ones(C, C, device=K.device, dtype=torch.bool), diagonal=0
             )
             diff_M = cs.unsqueeze(-1) - cs.unsqueeze(-2)
             decay_M = torch.exp(diff_M.masked_fill(~tril_incl, 0.0)).masked_fill(~tril_incl, 0.0)
             del diff_M, tril_incl
-            M = decay_M * torch.matmul(Q, K.transpose(-1, -2))   # (B, H, N, C, C)
-            del decay_M
-            GQ = G.unsqueeze(-1) * Q                             # (B, H, N, C, 2d)
+            M = (decay_M * QK.float()).to(orig_dtype)
+            del decay_M, QK
+
+            GQ = (G.unsqueeze(-1) * Q.float()).to(orig_dtype)
             del Q
 
-            d_end = torch.exp(cs[..., -1:] - cs)                 # (B, H, N, C)
-            K_end = (d_end.unsqueeze(-1) * K).transpose(-1, -2)  # (B, H, N, 2d, C)
-            G_end = G[..., -1].unsqueeze(-1).unsqueeze(-1)       # (B, H, N, 1, 1)
+            d_end = torch.exp(cs[..., -1:] - cs)             # (B, H, N, C)
+            K_end = (d_end.unsqueeze(-1) * K.float()).transpose(-1, -2).to(orig_dtype)
+            G_end = G[..., -1].unsqueeze(-1).unsqueeze(-1)   # (B, H, N, 1, 1) fp32
             del cs, cs_prev, d_end, G, K
 
-            # Inter-chunk recurrence (only N = T_pad / C steps)
+            # Inter-chunk recurrence: GEMMs in orig_dtype (Tensor Cores), S accumulated in fp32
+            S = torch.cat([S_re.float(), S_im.float()], dim=2)  # (B, H, 2d, d) fp32
             ys = []
             for n in range(N):
-                delta_n = U[:, :, n] - torch.matmul(W[:, :, n], S)
-                y_n = torch.matmul(GQ[:, :, n], S) + torch.matmul(M[:, :, n], delta_n)
+                S_c = S.to(orig_dtype)
+                delta_n = U[:, :, n] - torch.matmul(W[:, :, n], S_c)
+                y_n = torch.matmul(GQ[:, :, n], S_c) + torch.matmul(M[:, :, n], delta_n)
                 ys.append(y_n)
-                S = G_end[:, :, n] * S + torch.matmul(K_end[:, :, n], delta_n)
+                S = G_end[:, :, n] * S + torch.matmul(K_end[:, :, n], delta_n).float()
 
             y = torch.cat(ys, dim=2)[:, :, :T, :].transpose(1, 2).reshape(B, T, H * d)
             S_re_out, S_im_out = S.split(d, dim=2)

@@ -25,6 +25,15 @@ Estudo experimental e implementação em PyTorch de uma arquitetura de modelo de
 | `T = 2.048` | `4×` | `1.946` | `7.00` |
 | **`T = 4.096`** | **`8×`** | **`1.850`** | **`6.36`** |
 
+### Stress VRAM em GPU T4 (`6` camadas, `dim=384`, `heads=6`, `B=2`)
+
+| Contexto (`T`) | Echo v3 (`memory_efficient=True`) | Modern Transformer (FlashAttn/SDPA) | Economia Echo v3 |
+| :---: | :---: | :---: | :---: |
+| `T = 512` | **`252.5 MB`** | `281.1 MB` | **-10.2% VRAM** |
+| `T = 1.024` | **`424.4 MB`** | `500.8 MB` | **-15.3% VRAM** |
+| `T = 2.048` | **`775.8 MB`** | `921.2 MB` | **-15.8% VRAM** |
+| **`T = 4.096`** | **`1,478.6 MB`** | `1,780.7 MB` | **-17.0% VRAM** |
+
 ### Needle in a Haystack (NIAH) Zero-Shot até `64×` (`T = 64 → T = 4.096`)
 
 | Contexto (`T`) | Extrapolação | Echo v3 (`perm=1`) | Transformer Baseline | RAM Estado (Echo v3) | RAM Atenção (Transformer) |

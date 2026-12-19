@@ -123,14 +123,17 @@ def select_variants(mode):
     raise ValueError(f"unknown mode: {mode}")
 
 
-def benchmark_model(model, context_size, batch_size, dim, warmup, reps, device):
+def benchmark_model(model, context_size, batch_size, dim, warmup, reps, device, use_amp=False):
     model.train()
+    amp_enabled = bool(use_amp and device.type == "cuda")
 
     for _ in range(warmup):
         x = torch.randn(batch_size, context_size, dim, device=device)
         model.zero_grad(set_to_none=True)
-        y = model(x)
-        y.sum().backward()
+        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
+            y = model(x)
+            loss = y.float().sum()
+        loss.backward()
         synchronize(device)
 
     times = []
@@ -144,8 +147,10 @@ def benchmark_model(model, context_size, batch_size, dim, warmup, reps, device):
         synchronize(device)
 
         start = time.perf_counter()
-        y = model(x)
-        y.sum().backward()
+        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
+            y = model(x)
+            loss = y.float().sum()
+        loss.backward()
         synchronize(device)
 
         elapsed = time.perf_counter() - start
@@ -182,6 +187,8 @@ def run_benchmark(args):
 
     permanent_heads = getattr(args, "permanent_heads", 1)
     chunk_size = getattr(args, "chunk_size", 32)
+    use_amp = bool(getattr(args, "amp", False))
+    use_compile = bool(getattr(args, "compile", False))
 
     for context_size in contexts:
         for variant in variants:
@@ -197,6 +204,8 @@ def run_benchmark(args):
                     chunk_size=chunk_size,
                 ).to(device)
                 params = count_params(model)
+                if use_compile:
+                    model = torch.compile(model)
                 metrics = benchmark_model(
                     model,
                     context_size=context_size,
@@ -205,6 +214,7 @@ def run_benchmark(args):
                     warmup=args.warmup,
                     reps=args.reps,
                     device=device,
+                    use_amp=use_amp,
                 )
                 row = {
                     "variant": variant,
@@ -277,6 +287,8 @@ def parse_args():
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--reps", type=int, default=5)
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
+    parser.add_argument("--amp", action="store_true", help="Enable fp16 autocast on CUDA")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile (Triton/Inductor)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output-csv", type=str, default="")
     return parser.parse_args()

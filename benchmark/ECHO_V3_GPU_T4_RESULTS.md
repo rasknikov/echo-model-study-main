@@ -53,13 +53,13 @@ Avaliado no conjunto de validação real do TinyStories usando o checkpoint `ech
 
 ## 4. Stress Benchmark em GPU T4 (`T = 512` até `T = 4.096`, `dim=384`, `depth=6`, `heads=6`, `B=2`)
 
-| Contexto `T` | `echo_block` v2 | `echo_v3_block` (PyTorch puro) | `transformer_block` (Manual) | `modern_tf_block` (FlashAttn/SDPA CUDA) |
-| :---: | :---: | :---: | :---: | :---: |
-| `512` | `265 MB` (`0.485s`) | `587 MB` (`0.109s`) | `306 MB` (`0.034s`) | `281 MB` (`0.031s`) |
-| `1024` | `457 MB` (`1.018s`) | `1,081 MB` (`0.184s`) | `769 MB` (`0.087s`) | `501 MB` (`0.072s`) |
-| `2048` | `852 MB` (`3.373s`) | `2,094 MB` (`0.443s`) | `2,363 MB` (`0.248s`) | `921 MB` (`0.162s`) |
-| **`4096`** | `1,645 MB` (`12.221s`) | **`4,122 MB` (`1.102s`)** | `8,211 MB` (`0.820s`) | **`1,781 MB` (`0.465s`)** |
+| Contexto `T` | `echo_v3_block` (Antes) | **`echo_v3_block` (Nível 1: Mem-Efficient)** | `transformer_block` (Manual) | `modern_tf_block` (FlashAttn/SDPA CUDA) | VRAM (Echo v3 vs. FlashAttn) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `512` | `587 MB` (`0.109s`) | **`252.5 MB`** (`0.175s`) | `306 MB` (`0.034s`) | `281.1 MB` (`0.029s`) | **-10.2% VRAM** ✅ |
+| `1024` | `1,081 MB` (`0.184s`) | **`424.4 MB`** (`0.281s`) | `769 MB` (`0.087s`) | `500.8 MB` (`0.066s`) | **-15.3% VRAM** ✅ |
+| `2048` | `2,094 MB` (`0.443s`) | **`775.8 MB`** (`0.634s`) | `2,363 MB` (`0.248s`) | `921.2 MB` (`0.151s`) | **-15.8% VRAM** ✅ |
+| **`4096`** | `4,122 MB` (`1.102s`) | **`1,478.6 MB`** (`1.270s`) | `8,211 MB` (`0.820s`) | `1,780.7 MB` (`0.415s`) | **-17.0% VRAM (-64% vs antes!)** ✅ |
 
 **Leitura honesta de engenharia:**
-- Contra o **Transformer Clássico (atenção manual)**, o Echo v3 em PyTorch puro já usa **metade da VRAM** em `T=4096` (`4.12 GB` vs `8.21 GB`, `4.22×` menos na camada de atenção) e é **`10.6×` mais rápido que o Echo v2**.
-- Contra o **Modern Transformer com FlashAttention/SDPA**, o kernel C++/CUDA fundido da NVIDIA/PyTorch ainda vence em VRAM e velocidade em `T <= 4096` porque não materializa tensores intermediários na VRAM global — mostrando que **o próximo salto de performance do Echo v3 é puramente de implementação de baixo nível (kernel Triton fundido para o WY Chunkwise + `RMSNorm/SwiGLU`)**, e não de arquitetura matemática!
+- Com o **Nível 1 (recomputação seletiva no WY)**, o `echo_v3_block` cortou **64% da VRAM** em `T=4096` (`4.12 GB → 1.48 GB`, sem alterar 1 dígito da `PPL 7.14`) e passou a **vencer o Modern Transformer com FlashAttention/SDPA em VRAM em TODOS os contextos (`512`, `1024`, `2048` e `4096`)**!
+- O foco do **Nível 2** passa a ser puramente **velocidade** (`1.27s` vs `0.42s` em `T=4096`): mover os grandes `matmul` do WY para Tensor Cores `fp16` + fusão via `torch.compile` / Triton.
