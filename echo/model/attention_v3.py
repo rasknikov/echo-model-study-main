@@ -137,7 +137,7 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         """
         orig_dtype = v.dtype
         B, T, H, d = v.shape
-        C = min(self.chunk_size, T)
+        C = self.chunk_size if T >= self.chunk_size else T
         pad_len = (C - (T % C)) % C
 
         # Keep K, Q, V in orig_dtype for Tensor Core GEMMs

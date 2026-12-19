@@ -205,7 +205,8 @@ def run_benchmark(args):
                 ).to(device)
                 params = count_params(model)
                 if use_compile:
-                    model = torch.compile(model)
+                    torch._dynamo.reset()
+                    model = torch.compile(model, dynamic=False)
                 metrics = benchmark_model(
                     model,
                     context_size=context_size,
