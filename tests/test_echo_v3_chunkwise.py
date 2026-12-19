@@ -20,8 +20,8 @@ def test_chunkwise_matches_recurrent_outputs_and_states():
         for T in (1, 2, 13, 16, 32, 50, 64):
             x = torch.randn(2, T, 32)
             with torch.no_grad():
-                out_rec, (s_re_rec, s_im_rec) = attn(x, return_state=True, use_chunkwise=False)
-                out_chk, (s_re_chk, s_im_chk) = attn(x, return_state=True, use_chunkwise=True)
+                out_rec, (s_re_rec, s_im_rec, c_rec) = attn(x, return_state=True, use_chunkwise=False)
+                out_chk, (s_re_chk, s_im_chk, c_chk) = attn(x, return_state=True, use_chunkwise=True)
 
             assert torch.allclose(out_rec, out_chk, atol=1e-4, rtol=1e-4), (
                 f"Output mismatch (perm={perm_heads}, T={T}): "
@@ -35,6 +35,7 @@ def test_chunkwise_matches_recurrent_outputs_and_states():
                 f"S_im mismatch (perm={perm_heads}, T={T}): "
                 f"max_diff={(s_im_rec - s_im_chk).abs().max().item():.2e}"
             )
+            assert torch.allclose(c_rec, c_chk, atol=1e-6)
 
 
 def test_chunkwise_matches_recurrent_with_initial_state():
@@ -46,16 +47,38 @@ def test_chunkwise_matches_recurrent_with_initial_state():
     init_state = (torch.randn(2, 4, 8, 8) * 0.5, torch.randn(2, 4, 8, 8) * 0.5)
 
     with torch.no_grad():
-        out_rec, (s_re_rec, s_im_rec) = attn(
+        out_rec, (s_re_rec, s_im_rec, c_rec) = attn(
             x, state=init_state, return_state=True, use_chunkwise=False
         )
-        out_chk, (s_re_chk, s_im_chk) = attn(
+        out_chk, (s_re_chk, s_im_chk, c_chk) = attn(
             x, state=init_state, return_state=True, use_chunkwise=True
         )
 
     assert torch.allclose(out_rec, out_chk, atol=1e-4, rtol=1e-4)
     assert torch.allclose(s_re_rec, s_re_chk, atol=1e-4, rtol=1e-4)
     assert torch.allclose(s_im_rec, s_im_chk, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(c_rec, c_chk, atol=1e-6)
+
+
+def test_streaming_token_by_token_matches_full_forward():
+    torch.manual_seed(7)
+    model = EchoV3LLM(vocab_size=65, dim=32, depth=2, num_heads=4, permanent_heads=1, chunk_size=16)
+    model.eval()
+    idx = torch.randint(0, 65, (2, 40))
+
+    with torch.no_grad():
+        logits_full = model(idx)
+        # Prefill 20 tokens, then stream 20 tokens one by one
+        logits_pre, states = model(idx[:, :20], return_states=True)
+        stream_outs = [logits_pre]
+        for t in range(20, 40):
+            lt, states = model(idx[:, t : t + 1], states=states, return_states=True)
+            stream_outs.append(lt)
+        logits_stream = torch.cat(stream_outs, dim=1)
+
+    assert torch.allclose(logits_full, logits_stream, atol=1e-4, rtol=1e-4), (
+        f"Streaming mismatch: max_diff={(logits_full - logits_stream).abs().max().item():.2e}"
+    )
 
 
 def test_chunkwise_matches_recurrent_gradients():
@@ -72,10 +95,10 @@ def test_chunkwise_matches_recurrent_gradients():
     s_re_chk = s_re_rec.detach().clone().requires_grad_(True)
     s_im_chk = s_im_rec.detach().clone().requires_grad_(True)
 
-    y_rec, (fs_re_rec, fs_im_rec) = attn_rec(
+    y_rec, (fs_re_rec, fs_im_rec, _) = attn_rec(
         x_rec, state=(s_re_rec, s_im_rec), return_state=True, use_chunkwise=False
     )
-    y_chk, (fs_re_chk, fs_im_chk) = attn_chk(
+    y_chk, (fs_re_chk, fs_im_chk, _) = attn_chk(
         x_chk, state=(s_re_chk, s_im_chk), return_state=True, use_chunkwise=True
     )
 

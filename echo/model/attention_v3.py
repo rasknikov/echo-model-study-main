@@ -199,14 +199,43 @@ class EchoV3HolographicDeltaAttention(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        state: tuple[torch.Tensor, torch.Tensor] | None = None,
+        state: tuple[torch.Tensor, ...] | None = None,
         return_state: bool = False,
         use_chunkwise: bool | None = None,
     ):
         B, T, D = x.shape
 
-        # Causal local conv
-        xc = self.local_conv(x.transpose(1, 2))[:, :, :T].transpose(1, 2)
+        # Unpack optional state: (S_re, S_im) or (S_re, S_im, conv_state)
+        conv_state: torch.Tensor | None = None
+        if state is None:
+            S_re = x.new_zeros(B, self.num_heads, self.head_dim, self.head_dim)
+            S_im = x.new_zeros(B, self.num_heads, self.head_dim, self.head_dim)
+        elif len(state) == 2:
+            S_re, S_im = state
+        elif len(state) == 3:
+            S_re, S_im, conv_state = state
+        else:
+            raise ValueError(f"Expected state tuple of length 2 or 3, got {len(state)}")
+
+        # Causal local depthwise conv with exact streaming state support
+        x_t = x.transpose(1, 2)  # (B, D, T)
+        if self.conv_kernel > 1:
+            pad_k = self.conv_kernel - 1
+            if conv_state is None:
+                x_padded = F.pad(x_t, (pad_k, 0))
+            else:
+                x_padded = torch.cat([conv_state, x_t], dim=-1)
+            new_conv_state = x_padded[:, :, -pad_k:].contiguous()
+            xc = F.conv1d(
+                x_padded,
+                self.local_conv.weight,
+                self.local_conv.bias,
+                padding=0,
+                groups=self.dim,
+            ).transpose(1, 2)
+        else:
+            new_conv_state = None
+            xc = self.local_conv(x_t).transpose(1, 2)
         xc = F.silu(xc)
 
         k_re = self.proj_k_re(xc).view(B, T, self.num_heads, self.head_dim)
@@ -231,25 +260,19 @@ class EchoV3HolographicDeltaAttention(nn.Module):
                 gamma = perm_ones
         beta = torch.sigmoid(self.proj_beta(x))  # (B, T, H)
 
-        if state is None:
-            S_re = x.new_zeros(B, self.num_heads, self.head_dim, self.head_dim)
-            S_im = x.new_zeros(B, self.num_heads, self.head_dim, self.head_dim)
-        else:
-            S_re, S_im = state
-
         if use_chunkwise is None:
             use_chunkwise = T > 2
 
         if use_chunkwise:
-            y, final_state = self._forward_chunkwise(
+            y, (S_re_out, S_im_out) = self._forward_chunkwise(
                 k_re, k_im, q_re, q_im, v, gamma, beta, S_re, S_im
             )
         else:
-            y, final_state = self._forward_recurrent(
+            y, (S_re_out, S_im_out) = self._forward_recurrent(
                 k_re, k_im, q_re, q_im, v, gamma, beta, S_re, S_im
             )
 
         out = self.out_proj(y)
         if return_state:
-            return out, final_state
+            return out, (S_re_out, S_im_out, new_conv_state)
         return out

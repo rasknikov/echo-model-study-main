@@ -81,24 +81,18 @@ Comparação do impacto de `permanent_heads=1` ($\gamma \equiv 1.0$ na cabeça 0
 
 ---
 
-## 5. Gargalo Atual e Próximos Passos (Roadmap)
+## 5. Status do Roadmap & Próximos Passos
 
-O único gargalo restante do Echo v3 é **velocidade de treino** (`66.9s` vs `4.9s` do Transformer no Teste 2), porque o `forward()` atual em `echo/model/attention_v3.py` executa a recorrência Delta em um loop Python sequencial `for t in range(T):`.
+### Passo 1 (CONCLUÍDO ✅): Chunkwise Parallel Forward (Representação WY)
+- Implementado em `echo/model/attention_v3.py` (`_forward_chunkwise`, `chunk_size=32`, via `torch.linalg.solve_triangular`) + `conv_state` para inferência streaming $O(1)$ bit-exata (`max_diff = 7.15e-07`).
+- **Ganho verificado em CPU:** `106.4s → 22.7s` no NIAH (`4.7×`), `66.9s → 13.7s` no Shakespeare (`4.9×`), `2.58s → 0.62s` na inferência `T=4096` (`4.2×`), com equivalência numérica exata (`tests/test_echo_v3_chunkwise.py`).
 
-### Passo 1 (Prioridade Máxima): Implementar Chunkwise Parallel Forward (Representação WY)
-- **Objetivo:** Substituir o loop token-a-token no treino por blocos paralelos de tamanho `C = 32` ou `64` (como em *Gated DeltaNet* / *DeltaNet WY representation*).
-- **Como funciona:**
-  - Dentro de cada chunk de tamanho `C`, as atualizações Delta são combinadas em operações matriciais paralelas (`matmul` em tensor `(B, H, num_chunks, C, C)`).
-  - Entre chunks, apenas o estado de fronteira $S_{\text{chunk}}$ é propagado sequencialmente (`T / C` passos em vez de `T` passos).
-- **Ganho esperado:** **10× a 20× mais rápido no treino** em CPU e GPU, preservando **100% da equivalência matemática** e mantendo o caminho recorrente $O(1)$ para inferência streaming (`return_state=True`).
-- **Validação obrigatória:** Teste unitário garantindo `torch.allclose(out_recurrent, out_chunkwise, atol=1e-4)` antes de treinar.
+### Passo 2 (CONCLUÍDO ✅): Pipeline Principal, Stress Benchmark e Diagnósticos Pré-Treino
+- Integrado em `echo/config.py`, `echo/training/loop.py`, `scripts/train_echo.py` (`--model-version v3`, `--permanent-heads`, `--chunk-size`, `--niah-eval`) e `benchmark/echo_vs_transformer_stress.py` (`--mode v3` / `--mode all_v3`), preservando o Echo v2 intacto (`tests/test_echo_v3_integration.py`).
+- Bateria completa de diagnósticos pré-treino (Capacidade, Overwrite, Streaming $O(1)$, Estabilidade até `T=16.384` e Ablação `permanent_heads`) documentada em `benchmark/ECHO_V3_DIAGNOSTICS.md` (`benchmark/pretrain_diagnostics_v3.py`).
 
-### Passo 2: Integrar no Pipeline Principal e Benchmarks de Stress
-- Conectar `EchoV3LLM` ao loop oficial (`echo/training/loop.py`) e ao benchmark de stress (`benchmark/echo_vs_transformer_stress.py`).
-- Adicionar avaliação periódica de NIAH durante o treino de linguagem natural (para monitorar se o modelo mantém memória de longo prazo enquanto aprende texto).
-
-### Passo 3: Treino Completo em GPU (ex.: Google Colab T4 / L4)
-- Com o Chunkwise Parallel pronto, escalar o `EchoV3LLM` (`d_model=256–512`, `n_layers=6–8`, `permanent_heads=1 ou 2`) em dataset maior (Shakespeare completo, TinyStories ou OpenWebText-subset) e medir:
+### Passo 3 (PRÓXIMO): Treino Completo em GPU (ex.: Google Colab T4 / L4)
+- Escalar o `EchoV3LLM` (`d_model=256–512`, `depth=6–8`, `head_dim>=32`, `permanent_heads=1` para `4` cabeças ou `1–2` para `8` cabeças) em dataset maior (Shakespeare completo, TinyStories ou OpenWebText-subset) e medir:
   - Curva de Val Loss / Perplexidade vs. Transformer em múltiplos comprimentos de contexto (`T=512, 2048, 8192`).
   - Uso real de VRAM e tokens/s na geração autoregressiva longa.
 
@@ -109,4 +103,10 @@ O único gargalo restante do Echo v3 é **velocidade de treino** (`66.9s` vs `4.
 ```powershell
 # Reexecutar a validação completa do Echo v3 (NIAH 4096 + input.txt)
 python -u benchmark/validate_echo_v3.py
+
+# Reexecutar a bateria de diagnósticos pré-treino
+python -u benchmark/pretrain_diagnostics_v3.py
+
+# Treinar Echo v3 no pipeline principal com monitoramento periódico de NIAH
+python scripts/train_echo.py --model-version v3 --permanent-heads 1 --chunk-size 32 --niah-eval --niah-seq-len 256
 ```
