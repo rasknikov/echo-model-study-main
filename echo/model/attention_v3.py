@@ -18,6 +18,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 
 class EchoV3HolographicDeltaAttention(nn.Module):
@@ -28,6 +29,7 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         permanent_heads: int = 1,
         conv_kernel: int = 2,
         chunk_size: int = 32,
+        memory_efficient: bool = True,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -43,6 +45,7 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         self.permanent_heads = permanent_heads
         self.conv_kernel = conv_kernel
         self.chunk_size = chunk_size
+        self.memory_efficient = memory_efficient
 
         # Short causal local depthwise conv for binding adjacent (Key, Value) tokens
         self.local_conv = nn.Conv1d(
@@ -174,16 +177,18 @@ class EchoV3HolographicDeltaAttention(nn.Module):
             )
             diff_A = cs_prev.unsqueeze(-1) - cs.unsqueeze(-2)
             decay_A = torch.exp(diff_A.masked_fill(~tril_strict, 0.0)).masked_fill(~tril_strict, 0.0)
+            del diff_A, tril_strict
             KK = torch.matmul(K, K.transpose(-1, -2))            # (B, H, N, C, C)
-            A = b.unsqueeze(-1) * decay_A * KK
-            L = torch.eye(C, device=K.device, dtype=torch.float32) + A
+            L = torch.eye(C, device=K.device, dtype=torch.float32) + (b.unsqueeze(-1) * decay_A * KK)
+            del decay_A, KK
 
             # Solve (I + A) [U, W] = [b*V, b*G_prev*K] in parallel across all chunks
-            bV = b.unsqueeze(-1) * V
-            bGK = (b * G_prev).unsqueeze(-1) * K
-            rhs = torch.cat([bV, bGK], dim=-1)                   # (B, H, N, C, 3d)
+            rhs = torch.cat([b.unsqueeze(-1) * V, (b * G_prev).unsqueeze(-1) * K], dim=-1)
+            del V, b, G_prev
             sol = torch.linalg.solve_triangular(L, rhs, upper=False, unitriangular=True)
+            del L, rhs
             U, W = sol.split([d, 2 * d], dim=-1)                 # (B, H, N, C, d), (B, H, N, C, 2d)
+            del sol
 
             # Precompute intra-chunk output matrix M and inter-chunk transition weights
             tril_incl = torch.tril(
@@ -191,12 +196,16 @@ class EchoV3HolographicDeltaAttention(nn.Module):
             )
             diff_M = cs.unsqueeze(-1) - cs.unsqueeze(-2)
             decay_M = torch.exp(diff_M.masked_fill(~tril_incl, 0.0)).masked_fill(~tril_incl, 0.0)
+            del diff_M, tril_incl
             M = decay_M * torch.matmul(Q, K.transpose(-1, -2))   # (B, H, N, C, C)
+            del decay_M
             GQ = G.unsqueeze(-1) * Q                             # (B, H, N, C, 2d)
+            del Q
 
             d_end = torch.exp(cs[..., -1:] - cs)                 # (B, H, N, C)
             K_end = (d_end.unsqueeze(-1) * K).transpose(-1, -2)  # (B, H, N, 2d, C)
             G_end = G[..., -1].unsqueeze(-1).unsqueeze(-1)       # (B, H, N, 1, 1)
+            del cs, cs_prev, d_end, G, K
 
             # Inter-chunk recurrence (only N = T_pad / C steps)
             ys = []
@@ -211,26 +220,15 @@ class EchoV3HolographicDeltaAttention(nn.Module):
 
         return y.to(orig_dtype), (S_re_out.to(orig_dtype), S_im_out.to(orig_dtype))
 
-    def forward(
+    def _forward_core(
         self,
         x: torch.Tensor,
-        state: tuple[torch.Tensor, ...] | None = None,
-        return_state: bool = False,
-        use_chunkwise: bool | None = None,
-    ):
+        S_re: torch.Tensor,
+        S_im: torch.Tensor,
+        conv_state: torch.Tensor | None,
+        use_chunkwise: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         B, T, D = x.shape
-
-        # Unpack optional state: (S_re, S_im) or (S_re, S_im, conv_state)
-        conv_state: torch.Tensor | None = None
-        if state is None:
-            S_re = x.new_zeros(B, self.num_heads, self.head_dim, self.head_dim)
-            S_im = x.new_zeros(B, self.num_heads, self.head_dim, self.head_dim)
-        elif len(state) == 2:
-            S_re, S_im = state
-        elif len(state) == 3:
-            S_re, S_im, conv_state = state
-        else:
-            raise ValueError(f"Expected state tuple of length 2 or 3, got {len(state)}")
 
         # Causal local depthwise conv with exact streaming state support
         x_t = x.transpose(1, 2)  # (B, D, T)
@@ -275,9 +273,6 @@ class EchoV3HolographicDeltaAttention(nn.Module):
                 gamma = perm_ones
         beta = torch.sigmoid(self.proj_beta(x))  # (B, T, H)
 
-        if use_chunkwise is None:
-            use_chunkwise = T > 2
-
         if use_chunkwise:
             y, (S_re_out, S_im_out) = self._forward_chunkwise(
                 k_re, k_im, q_re, q_im, v, gamma, beta, S_re, S_im
@@ -288,6 +283,74 @@ class EchoV3HolographicDeltaAttention(nn.Module):
             )
 
         out = self.out_proj(y)
+        return out, S_re_out, S_im_out, new_conv_state
+
+    def _forward_core_out_only(
+        self,
+        x: torch.Tensor,
+        S_re: torch.Tensor,
+        S_im: torch.Tensor,
+        conv_state: torch.Tensor | None,
+    ) -> torch.Tensor:
+        out, _, _, _ = self._forward_core(x, S_re, S_im, conv_state, True)
+        return out
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        state: tuple[torch.Tensor, ...] | None = None,
+        return_state: bool = False,
+        use_chunkwise: bool | None = None,
+    ):
+        B, T, D = x.shape
+
+        # Unpack optional state: (S_re, S_im) or (S_re, S_im, conv_state)
+        conv_state: torch.Tensor | None = None
+        if state is None:
+            S_re = x.new_zeros(B, self.num_heads, self.head_dim, self.head_dim)
+            S_im = x.new_zeros(B, self.num_heads, self.head_dim, self.head_dim)
+        elif len(state) == 2:
+            S_re, S_im = state
+        elif len(state) == 3:
+            S_re, S_im, conv_state = state
+        else:
+            raise ValueError(f"Expected state tuple of length 2 or 3, got {len(state)}")
+
+        if use_chunkwise is None:
+            use_chunkwise = T > 2
+
+        use_ckpt = (
+            self.memory_efficient
+            and self.training
+            and torch.is_grad_enabled()
+            and use_chunkwise
+        )
+
+        if use_ckpt and not return_state:
+            return grad_checkpoint(
+                self._forward_core_out_only,
+                x,
+                S_re,
+                S_im,
+                conv_state,
+                use_reentrant=False,
+            )
+
+        if use_ckpt and return_state:
+            out, S_re_out, S_im_out, new_conv_state = grad_checkpoint(
+                self._forward_core,
+                x,
+                S_re,
+                S_im,
+                conv_state,
+                True,
+                use_reentrant=False,
+            )
+            return out, (S_re_out, S_im_out, new_conv_state)
+
+        out, S_re_out, S_im_out, new_conv_state = self._forward_core(
+            x, S_re, S_im, conv_state, use_chunkwise
+        )
         if return_state:
             return out, (S_re_out, S_im_out, new_conv_state)
         return out
