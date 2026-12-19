@@ -53,6 +53,7 @@ class EchoV3LLM(nn.Module):
         permanent_heads: int = 1,
         mlp_mult: int = 4,
         chunk_size: int = 32,
+        tie_weights: bool = False,
     ) -> None:
         super().__init__()
         self.token_emb = nn.Embedding(vocab_size, dim)
@@ -69,7 +70,10 @@ class EchoV3LLM(nn.Module):
             ]
         )
         self.ln_f = nn.LayerNorm(dim)
-        self.lm_head = nn.Linear(dim, vocab_size)
+        self.lm_head = nn.Linear(dim, vocab_size, bias=not tie_weights)
+        if tie_weights:
+            nn.init.normal_(self.token_emb.weight, mean=0.0, std=0.02)
+            self.lm_head.weight = self.token_emb.weight
 
     def forward(self, idx: torch.Tensor, states: list | None = None, return_states: bool = False):
         x = self.token_emb(idx)

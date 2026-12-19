@@ -132,9 +132,25 @@ def test_echo_v3_llm_smoke():
     assert len(next_states) == 2
 
 
+def test_amp_bfloat16_autocast_smoke():
+    torch.manual_seed(4)
+    model = EchoV3LLM(
+        vocab_size=65, dim=32, depth=2, num_heads=4, permanent_heads=1, chunk_size=16, tie_weights=True
+    )
+    idx = torch.randint(0, 65, (2, 40))
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        logits = model(idx)
+        loss = logits.float().pow(2).mean()
+    loss.backward()
+    assert torch.isfinite(logits).all()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+
 if __name__ == "__main__":
     test_chunkwise_matches_recurrent_outputs_and_states()
     test_chunkwise_matches_recurrent_with_initial_state()
+    test_streaming_token_by_token_matches_full_forward()
     test_chunkwise_matches_recurrent_gradients()
     test_echo_v3_llm_smoke()
+    test_amp_bfloat16_autocast_smoke()
     print("ALL ECHO V3 CHUNKWISE TESTS PASSED!")
