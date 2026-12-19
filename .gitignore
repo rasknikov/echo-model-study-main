@@ -1,0 +1,14 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+echo/__pycache__/
+data/__pycache__/
+model/__pycache__/
+training/__pycache__/
+utils/__pycache__/
+scripts/__pycache__/
+tests/__pycache__/
+benchmark/results/
