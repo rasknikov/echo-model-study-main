@@ -338,7 +338,11 @@ def main():
 
     # 2. Build Param-Matched Transformer Baseline
     tf_builder = lambda v, d, depth, h: build_transformer_tied(v, d, depth, h, args.block_size)
-    tf_dim, tf_params = find_d_model(echo_params, tf_builder, args.heads, args.depth, vocab_size)
+    min_d = max(args.heads, ((max(32, args.dim - 64)) // args.heads) * args.heads)
+    max_d = args.dim + 128
+    tf_dim, tf_params = find_d_model(
+        echo_params, tf_builder, args.heads, args.depth, vocab_size, min_d=min_d, max_d=max_d
+    )
     tf_model = tf_builder(vocab_size, tf_dim, args.depth, args.heads).to(device)
 
     print(
