@@ -1,0 +1,88 @@
+# Echo Model Study — From Echo v2 to Echo v3 (Holographic Gated Delta Attention)
+
+Estudo experimental e implementação em PyTorch de uma arquitetura de modelo de linguagem de complexidade **$O(n)$ em tempo** e **$O(1)$ em memória na inferência** (**Echo v3**), comparada de forma controlada (*param-matched*) contra o **Echo v2**, um **Transformer Clássico** e um **Modern Transformer estilo Llama (RoPE + FlashAttention/SDPA + RMSNorm + SwiGLU)**.
+
+---
+
+## 1. Resumo dos Resultados (Destaques)
+
+### Treino Param-Matched em GPU T4 (`TinyStories`, GPT-2 BPE 50K, `32.8M` tokens, ~`31.5M` params)
+
+| Modelo | Arquitetura | Parâmetros | Best Val Loss | Melhor PPL | Final Val (`PPL`) |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Echo v3 ($O(n)$)** | Holographic Delta (`perm=1`), LayerNorm + GELU (PyTorch puro) | `31.75M` | **`1.966`** | **`7.14`** | **`1.966` (`7.14`)** |
+| **Modern Transformer ($O(n^2)$)** | **RoPE + FlashAttention/SDPA + RMSNorm + SwiGLU** | `31.20M` | **`1.965`** | **`7.14`** | `2.026` (`7.58`) |
+| **Transformer Clássico ($O(n^2)$)** | Learned Pos + Atenção Manual + LayerNorm + GELU | `31.43M` | `2.110` | `8.25` | `2.153` (`8.61`) |
+
+![Echo v3 vs Classic vs Modern Transformer T4 3-Way](benchmark/colab_t4_3way.png)
+
+### Extrapolação Zero-Shot em Texto Real (`TinyStories`, treinado apenas em `T = 512`)
+
+| Contexto (`T`) | Extrapolação | Echo v3 Val Loss | Echo v3 Perplexidade (`PPL`) |
+| :---: | :---: | :---: | :---: |
+| `T = 512` | `1×` | `1.991` | `7.32` |
+| `T = 1.024` | `2×` | `1.980` | `7.24` |
+| `T = 2.048` | `4×` | `1.946` | `7.00` |
+| **`T = 4.096`** | **`8×`** | **`1.850`** | **`6.36`** |
+
+### Needle in a Haystack (NIAH) Zero-Shot até `64×` (`T = 64 → T = 4.096`)
+
+| Contexto (`T`) | Extrapolação | Echo v3 (`perm=1`) | Transformer Baseline | RAM Estado (Echo v3) | RAM Atenção (Transformer) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `T = 64` | `1×` | **`99.5%`** | `23.4%` | `16 KB` | `128 KB` |
+| `T = 512` | `8×` | **`98.4%`** | `20.3%` | `16 KB` | `8 MB` |
+| `T = 1.024` | `16×` | **`96.9%`** | `20.8%` | `16 KB` | `32 MB` |
+| `T = 2.048` | `32×` | **`95.3%`** | `18.8%` | `16 KB` | `128 MB` |
+| `T = 4.096` | `64×` | **`77.1%`** | `18.8%` | **`16 KB`** | **`512 MB`** (`32.000×`) |
+
+---
+
+## 2. Arquitetura do Echo v3 (`EchoV3HolographicDeltaAttention`)
+
+O Echo v3 resolve os gargalos estruturais do Echo v2 preservando $O(n)$ em tempo e $O(1)$ em RAM na inferência:
+
+1. **Convolução Causal Local (`k=2`, depthwise) com `conv_state`:** acopla pares adjacentes `(Chave, Valor)` com equivalência numérica bit-exata entre `forward` completo e streaming token-a-token (`max_diff = 7.15e-07`).
+2. **Estado Matricial Holográfico Complexo $S_t \in \mathbb{C}^{H \times d \times d}$ com Regra Delta Gated:**
+   $$v_{\text{old}} = \operatorname{Re}(k_t^H S_{t-1}), \qquad S_t = \gamma_t S_{t-1} + \beta_t \, k_t \otimes (v_t - v_{\text{old}}), \qquad y_t = \operatorname{Re}(q_t^H S_t)$$
+   Chaves e consultas unitárias ($\|k_t\|_2 = \|q_t\|_2 = 1$) garantem estabilidade numérica sem explosão mesmo até `T = 16.384`.
+3. **Cabeça Permanente (`permanent_heads = 1`, ~15–25% das cabeças):** trava $\gamma_t \equiv 1.0$ na primeira cabeça (memória sem decaimento exponencial), enquanto as demais cabeças mantêm $\gamma_t$ seletivo para contexto local/médio.
+4. **Chunkwise Parallel Forward (Representação WY):** substitui o loop token-a-token por blocos paralelos de tamanho `C = 32` ou `64` via `torch.linalg.solve_triangular` (AMP-safe em `fp32`), gerando **~5× speedup em CPU** e **10.6× speedup vs. Echo v2 em GPU T4**.
+
+---
+
+## 3. Estrutura do Repositório
+
+- `echo/model/attention_v3.py` — `EchoV3HolographicDeltaAttention` (Chunkwise WY + Streaming $O(1)$ com `conv_state` + AMP-safe).
+- `echo/model/echo_v3.py` — `EchoV3Block` e `EchoV3LLM` (drop-in replacement com `tie_weights`).
+- `echo/model/attention.py`, `echo/model/echo_v2.py` — Base original do **Echo v2** preservada intacta.
+- `transformer_baseline/model/transformer_lm.py` — Transformer Clássico baseline.
+- `transformer_baseline/model/modern_transformer.py` — Modern Transformer baseline (RoPE + FlashAttention/SDPA + RMSNorm + SwiGLU).
+- `scripts/train_colab_t4_tinystories.py` — Treino param-matched em TinyStories (GPU T4, `fp16` AMP, Cosine LR, NIAH periódico).
+- `scripts/eval_colab_t4_checkpoints.py` — Avaliação de checkpoints (histórias lado a lado, streaming GPU e extrapolação `T=512..4096`).
+- `notebooks/echo_v3_colab_t4.ipynb` — Notebook completo pronto para Google Colab T4.
+- `benchmark/ECHO_V3_DIAGNOSTICS.md` — Bateria de diagnósticos pré-treino (Capacidade, Overwrite, Streaming, Estabilidade `T=16K` e Ablação `permanent_heads`).
+- `benchmark/ECHO_V3_GPU_T4_RESULTS.md` — Relatório completo dos resultados em GPU T4 (3-way + Stress GPU).
+- `tests/test_echo_v3_chunkwise.py`, `tests/test_echo_v3_integration.py` — Testes unitários de equivalência numérica, gradientes, streaming e AMP.
+
+---
+
+## 4. Comandos Rápidos
+
+```bash
+# Testes de equivalência WY, gradientes, streaming e AMP
+python -u tests/test_echo_v3_chunkwise.py
+python -u tests/test_echo_v3_integration.py
+
+# Validação CPU (NIAH até T=4096 + Shakespeare)
+python -u benchmark/validate_echo_v3.py
+
+# Diagnósticos pré-treino (Echo v3 vs Transformer)
+python -u benchmark/pretrain_diagnostics_v3.py --models both
+
+# Stress Benchmark (Echo v2 vs Echo v3 vs Transformer / Modern SDPA)
+python -u benchmark/echo_vs_transformer_stress.py --mode all_v3 --contexts 512,1024,2048,4096
+python -u benchmark/echo_vs_transformer_stress.py --mode modern --contexts 512,1024,2048,4096
+
+# Treino no pipeline principal com monitoramento periódico de NIAH
+python -u scripts/train_echo.py --model-version v3 --permanent-heads 1 --chunk-size 32 --niah-eval
+```
