@@ -27,18 +27,22 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         num_heads: int = 4,
         permanent_heads: int = 1,
         conv_kernel: int = 2,
+        chunk_size: int = 32,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError("dim must be divisible by num_heads!")
         if not (0 <= permanent_heads <= num_heads):
             raise ValueError("permanent_heads must be between 0 and num_heads")
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be >= 1")
 
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.permanent_heads = permanent_heads
         self.conv_kernel = conv_kernel
+        self.chunk_size = chunk_size
 
         # Short causal local depthwise conv for binding adjacent (Key, Value) tokens
         self.local_conv = nn.Conv1d(
@@ -60,11 +64,144 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         # High initial retention bias (~0.92+) so needles survive long haystacks early in training
         nn.init.constant_(self.proj_gamma.bias, 2.5)
 
+    def _forward_recurrent(
+        self,
+        k_re: torch.Tensor,
+        k_im: torch.Tensor,
+        q_re: torch.Tensor,
+        q_im: torch.Tensor,
+        v: torch.Tensor,
+        gamma: torch.Tensor,
+        beta: torch.Tensor,
+        S_re: torch.Tensor,
+        S_im: torch.Tensor,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        B, T, H, d = v.shape
+        gamma_e = gamma.view(B, T, H, 1, 1)
+        beta_e = beta.view(B, T, H, 1)
+
+        outs = []
+        for t in range(T):
+            kr, ki = k_re[:, t], k_im[:, t]
+            qr, qi = q_re[:, t], q_im[:, t]
+            vt = v[:, t]
+            gt = gamma_e[:, t]
+            bt = beta_e[:, t]
+
+            # 1. Read existing memory along key k_t: v_old = Re(k_t^H S)
+            v_old = torch.einsum("bhd,bhde->bhe", kr, S_re) + torch.einsum("bhd,bhde->bhe", ki, S_im)
+            # 2. Delta error gated by selective write gate beta_t
+            delta = bt * (vt - v_old)
+            # 3. Gated Delta update on Holographic State S_t (O(1) RAM!)
+            S_re = gt * S_re + torch.einsum("bhd,bhe->bhde", kr, delta)
+            S_im = gt * S_im + torch.einsum("bhd,bhe->bhde", ki, delta)
+            # 4. Resonant readout with query q_t: y_t = Re(q_t^H S_t)
+            yt = torch.einsum("bhd,bhde->bhe", qr, S_re) + torch.einsum("bhd,bhde->bhe", qi, S_im)
+            outs.append(yt)
+
+        y = torch.stack(outs, dim=1).reshape(B, T, H * d)
+        return y, (S_re, S_im)
+
+    def _forward_chunkwise(
+        self,
+        k_re: torch.Tensor,
+        k_im: torch.Tensor,
+        q_re: torch.Tensor,
+        q_im: torch.Tensor,
+        v: torch.Tensor,
+        gamma: torch.Tensor,
+        beta: torch.Tensor,
+        S_re: torch.Tensor,
+        S_im: torch.Tensor,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """
+        Chunkwise Parallel Forward via WY Representation.
+        Mathematically equivalent to `_forward_recurrent`, replacing the T-step
+        token loop with N = ceil(T / C) chunk steps and batched matmuls.
+        """
+        B, T, H, d = v.shape
+        C = min(self.chunk_size, T)
+        pad_len = (C - (T % C)) % C
+
+        # Isometric real embedding: C^d -> R^{2d}
+        K = torch.cat([k_re, k_im], dim=-1).transpose(1, 2)  # (B, H, T, 2d)
+        Q = torch.cat([q_re, q_im], dim=-1).transpose(1, 2)  # (B, H, T, 2d)
+        V = v.transpose(1, 2)                                # (B, H, T, d)
+        g = gamma.transpose(1, 2)                            # (B, H, T)
+        b = beta.transpose(1, 2)                             # (B, H, T)
+        S = torch.cat([S_re, S_im], dim=2)                   # (B, H, 2d, d)
+
+        if pad_len > 0:
+            K = F.pad(K, (0, 0, 0, pad_len))
+            Q = F.pad(Q, (0, 0, 0, pad_len))
+            V = F.pad(V, (0, 0, 0, pad_len))
+            g = F.pad(g, (0, pad_len), value=1.0)
+            b = F.pad(b, (0, pad_len), value=0.0)
+
+        T_pad = T + pad_len
+        N = T_pad // C
+
+        K = K.reshape(B, H, N, C, 2 * d)
+        Q = Q.reshape(B, H, N, C, 2 * d)
+        V = V.reshape(B, H, N, C, d)
+        g = g.reshape(B, H, N, C)
+        b = b.reshape(B, H, N, C)
+
+        # Cumulative log-decays inside each chunk (all exponents <= 0, overflow-free)
+        log_g = torch.log(g.clamp(min=1e-7))
+        cs = torch.cumsum(log_g, dim=-1)                     # (B, H, N, C)
+        cs_prev = F.pad(cs[..., :-1], (1, 0), value=0.0)     # cs_{i-1} with cs_{-1} = 0
+        G = torch.exp(cs)                                    # (B, H, N, C)
+        G_prev = torch.exp(cs_prev)                          # (B, H, N, C)
+
+        # Strictly lower-triangular WY system: (I + A) Delta = b*V - (b*G_prev*K) S_init
+        tril_strict = torch.tril(
+            torch.ones(C, C, device=K.device, dtype=torch.bool), diagonal=-1
+        )
+        diff_A = cs_prev.unsqueeze(-1) - cs.unsqueeze(-2)
+        decay_A = torch.exp(diff_A.masked_fill(~tril_strict, 0.0)).masked_fill(~tril_strict, 0.0)
+        KK = torch.matmul(K, K.transpose(-1, -2))            # (B, H, N, C, C)
+        A = b.unsqueeze(-1) * decay_A * KK
+        L = torch.eye(C, device=K.device, dtype=K.dtype) + A
+
+        # Solve (I + A) [U, W] = [b*V, b*G_prev*K] in parallel across all chunks
+        bV = b.unsqueeze(-1) * V
+        bGK = (b * G_prev).unsqueeze(-1) * K
+        rhs = torch.cat([bV, bGK], dim=-1)                   # (B, H, N, C, 3d)
+        sol = torch.linalg.solve_triangular(L, rhs, upper=False, unitriangular=True)
+        U, W = sol.split([d, 2 * d], dim=-1)                 # (B, H, N, C, d), (B, H, N, C, 2d)
+
+        # Precompute intra-chunk output matrix M and inter-chunk transition weights
+        tril_incl = torch.tril(
+            torch.ones(C, C, device=K.device, dtype=torch.bool), diagonal=0
+        )
+        diff_M = cs.unsqueeze(-1) - cs.unsqueeze(-2)
+        decay_M = torch.exp(diff_M.masked_fill(~tril_incl, 0.0)).masked_fill(~tril_incl, 0.0)
+        M = decay_M * torch.matmul(Q, K.transpose(-1, -2))   # (B, H, N, C, C)
+        GQ = G.unsqueeze(-1) * Q                             # (B, H, N, C, 2d)
+
+        d_end = torch.exp(cs[..., -1:] - cs)                 # (B, H, N, C)
+        K_end = (d_end.unsqueeze(-1) * K).transpose(-1, -2)  # (B, H, N, 2d, C)
+        G_end = G[..., -1].unsqueeze(-1).unsqueeze(-1)       # (B, H, N, 1, 1)
+
+        # Inter-chunk recurrence (only N = T_pad / C steps)
+        ys = []
+        for n in range(N):
+            delta_n = U[:, :, n] - torch.matmul(W[:, :, n], S)
+            y_n = torch.matmul(GQ[:, :, n], S) + torch.matmul(M[:, :, n], delta_n)
+            ys.append(y_n)
+            S = G_end[:, :, n] * S + torch.matmul(K_end[:, :, n], delta_n)
+
+        y = torch.cat(ys, dim=2)[:, :, :T, :].transpose(1, 2).reshape(B, T, H * d)
+        S_re_out, S_im_out = S.split(d, dim=2)
+        return y, (S_re_out, S_im_out)
+
     def forward(
         self,
         x: torch.Tensor,
         state: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_state: bool = False,
+        use_chunkwise: bool | None = None,
     ):
         B, T, D = x.shape
 
@@ -92,8 +229,7 @@ class EchoV3HolographicDeltaAttention(nn.Module):
                 gamma = torch.cat([perm_ones, gamma[:, :, self.permanent_heads :]], dim=-1)
             else:
                 gamma = perm_ones
-        gamma = gamma.view(B, T, self.num_heads, 1, 1)
-        beta = torch.sigmoid(self.proj_beta(x)).view(B, T, self.num_heads, 1)
+        beta = torch.sigmoid(self.proj_beta(x))  # (B, T, H)
 
         if state is None:
             S_re = x.new_zeros(B, self.num_heads, self.head_dim, self.head_dim)
@@ -101,26 +237,19 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         else:
             S_re, S_im = state
 
-        outs = []
-        for t in range(T):
-            kr, ki = k_re[:, t], k_im[:, t]
-            qr, qi = q_re[:, t], q_im[:, t]
-            vt = v[:, t]
-            gt = gamma[:, t]
-            bt = beta[:, t]
+        if use_chunkwise is None:
+            use_chunkwise = T > 2
 
-            # 1. Read existing memory along key k_t: v_old = Re(k_t^H S)
-            v_old = torch.einsum("bhd,bhde->bhe", kr, S_re) + torch.einsum("bhd,bhde->bhe", ki, S_im)
-            # 2. Delta error gated by selective write gate beta_t
-            delta = bt * (vt - v_old)
-            # 3. Gated Delta update on Holographic State S_t (O(1) RAM!)
-            S_re = gt * S_re + torch.einsum("bhd,bhe->bhde", kr, delta)
-            S_im = gt * S_im + torch.einsum("bhd,bhe->bhde", ki, delta)
-            # 4. Resonant readout with query q_t: y_t = Re(q_t^H S_t)
-            yt = torch.einsum("bhd,bhde->bhe", qr, S_re) + torch.einsum("bhd,bhde->bhe", qi, S_im)
-            outs.append(yt)
+        if use_chunkwise:
+            y, final_state = self._forward_chunkwise(
+                k_re, k_im, q_re, q_im, v, gamma, beta, S_re, S_im
+            )
+        else:
+            y, final_state = self._forward_recurrent(
+                k_re, k_im, q_re, q_im, v, gamma, beta, S_re, S_im
+            )
 
-        out = self.out_proj(torch.stack(outs, dim=1).reshape(B, T, D))
+        out = self.out_proj(y)
         if return_state:
-            return out, (S_re, S_im)
+            return out, final_state
         return out
