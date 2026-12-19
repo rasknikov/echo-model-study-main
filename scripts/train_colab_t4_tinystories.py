@@ -180,8 +180,13 @@ def train_one_model(name, model, train_data, val_data, args, device, save_dir):
     use_amp = (device == "cuda") and (not args.no_amp)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
+    raw_model = model
+    if getattr(args, "compile", False) and device == "cuda":
+        torch._dynamo.reset()
+        model = torch.compile(model, dynamic=False)
+
     opt = torch.optim.AdamW(
-        model.parameters(),
+        raw_model.parameters(),
         lr=args.lr,
         betas=(0.9, 0.95),
         weight_decay=args.weight_decay,
@@ -223,7 +228,7 @@ def train_one_model(name, model, train_data, val_data, args, device, save_dir):
             scaler.scale(loss).backward()
 
         scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         scaler.step(opt)
         scaler.update()
 
@@ -266,7 +271,7 @@ def train_one_model(name, model, train_data, val_data, args, device, save_dir):
 
             if va_loss < best_val:
                 best_val = va_loss
-                torch.save({"model": model.state_dict(), "step": step, "val_loss": va_loss}, ckpt_path)
+                torch.save({"model": raw_model.state_dict(), "step": step, "val_loss": va_loss}, ckpt_path)
 
     peak_vram = torch.cuda.max_memory_allocated() / (1024 ** 2) if device == "cuda" else 0.0
     return {"best_val": best_val, "ppl": math.exp(min(20.0, best_val)), "peak_vram_mb": peak_vram, "csv": csv_path}
@@ -296,11 +301,12 @@ def main():
     p.add_argument("--lr", type=float, default=6e-4)
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--no-amp", action="store_true")
+    p.add_argument("--compile", action="store_true", help="Enable torch.compile (Triton/Inductor) on CUDA")
     p.add_argument(
         "--only",
         type=str,
         default="both",
-        choices=["both", "echo_v3", "transformer", "modern_transformer"],
+        choices=["both", "echo_v3", "echo_v3_plus", "transformer", "modern_transformer"],
     )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--smoke", action="store_true", help="Fast local CPU sanity check")
@@ -364,6 +370,28 @@ def main():
         print("\n--- Treinando Echo v3 ---")
         res_echo = train_one_model("echo_v3", echo_v3, train_data, val_data, args, device, args.save_dir)
 
+    res_echo_plus = None
+    echo_plus = None
+    echo_plus_params = 0
+    if args.only == "echo_v3_plus":
+        echo_plus = EchoV3LLM(
+            vocab_size=vocab_size,
+            dim=args.dim,
+            depth=args.depth,
+            num_heads=args.heads,
+            permanent_heads=args.permanent_heads,
+            chunk_size=args.chunk_size,
+            tie_weights=True,
+            modern_ffn=True,
+        ).to(device)
+        echo_plus_params = count_params(echo_plus)
+        print(
+            f"Echo v3+ (RMSNorm+SwiGLU): dim={args.dim} ({echo_plus_params:,} params)",
+            flush=True,
+        )
+        print("\n--- Treinando Echo v3+ (Holographic Delta + RMSNorm + SwiGLU) ---")
+        res_echo_plus = train_one_model("echo_v3_plus", echo_plus, train_data, val_data, args, device, args.save_dir)
+
     res_tf = None
     if args.only in ("both", "transformer"):
         print("\n--- Treinando Transformer Baseline ---")
@@ -402,6 +430,10 @@ def main():
         txt_echo, tps_echo = generate_text(echo_v3, enc, prompt, gen_len, device, is_echo_v3=True, block_size=args.block_size)
         print(f"Echo v3            | Params={echo_params:>10,} | Best Val={res_echo['best_val']:.3f} | PPL={res_echo['ppl']:6.2f} | PeakVRAM={res_echo['peak_vram_mb']:6.0f}MB | Gen={tps_echo:6.1f} tok/s")
         print(f"\n[Amostra Echo v3]\n{txt_echo[:400]}")
+    if res_echo_plus is not None and echo_plus is not None:
+        txt_ep, tps_ep = generate_text(echo_plus, enc, prompt, gen_len, device, is_echo_v3=True, block_size=args.block_size)
+        print(f"Echo v3+ (SwiGLU)  | Params={echo_plus_params:>10,} | Best Val={res_echo_plus['best_val']:.3f} | PPL={res_echo_plus['ppl']:6.2f} | PeakVRAM={res_echo_plus['peak_vram_mb']:6.0f}MB | Gen={tps_ep:6.1f} tok/s")
+        print(f"\n[Amostra Echo v3+]\n{txt_ep[:400]}")
     if res_tf is not None:
         txt_tf, tps_tf = generate_text(tf_model, enc, prompt, gen_len, device, is_echo_v3=False, block_size=args.block_size)
         print(f"Transformer        | Params={tf_params:>10,} | Best Val={res_tf['best_val']:.3f} | PPL={res_tf['ppl']:6.2f} | PeakVRAM={res_tf['peak_vram_mb']:6.0f}MB | Gen={tps_tf:6.1f} tok/s")
