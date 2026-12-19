@@ -14,6 +14,10 @@ from echo.model.echo_v3 import EchoV3Block
 from echo.utils.metrics import count_params
 from transformer_baseline.model.attention import CausalSelfAttention
 from transformer_baseline.model.block import TransformerBlock
+from transformer_baseline.model.modern_transformer import (
+    ModernCausalSelfAttention,
+    ModernTransformerBlock,
+)
 
 
 class ModuleStack(nn.Module):
@@ -89,6 +93,10 @@ def build_model(variant, dim, heads, block_size, depth, permanent_heads=1, chunk
         )
     if variant == "transformer_block":
         return ModuleStack([TransformerBlock(dim, heads, block_size) for _ in range(depth)])
+    if variant == "modern_tf_attention":
+        return ModernCausalSelfAttention(dim, num_heads=heads)
+    if variant == "modern_tf_block":
+        return ModuleStack([ModernTransformerBlock(dim, num_heads=heads) for _ in range(depth)])
     raise ValueError(f"unknown benchmark variant: {variant}")
 
 
@@ -110,6 +118,8 @@ def select_variants(mode):
             "echo_v3_block",
             "transformer_block",
         ]
+    if mode == "modern":
+        return ["echo_v3_attention", "modern_tf_attention", "echo_v3_block", "modern_tf_block"]
     raise ValueError(f"unknown mode: {mode}")
 
 
@@ -256,7 +266,7 @@ def parse_args():
         "--mode",
         type=str,
         default="all",
-        choices=["all", "attention", "block", "v3", "all_v3"],
+        choices=["all", "attention", "block", "v3", "all_v3", "modern"],
     )
     parser.add_argument("--dim", type=int, default=176)
     parser.add_argument("--heads", type=int, default=4)

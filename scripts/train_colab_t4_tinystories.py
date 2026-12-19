@@ -37,6 +37,7 @@ from echo.model.echo_v3 import EchoV3LLM
 from echo.model.sizing import find_d_model
 from echo.utils.metrics import count_params
 from echo.utils.niah_eval import evaluate_in_context_niah
+from transformer_baseline.model.modern_transformer import ModernTransformerLM
 from transformer_baseline.model.transformer_lm import TransformerBaselineLM
 
 
@@ -295,7 +296,12 @@ def main():
     p.add_argument("--lr", type=float, default=6e-4)
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--no-amp", action="store_true")
-    p.add_argument("--only", type=str, default="both", choices=["both", "echo_v3", "transformer"])
+    p.add_argument(
+        "--only",
+        type=str,
+        default="both",
+        choices=["both", "echo_v3", "transformer", "modern_transformer"],
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--smoke", action="store_true", help="Fast local CPU sanity check")
     args = p.parse_args()
@@ -363,18 +369,47 @@ def main():
         print("\n--- Treinando Transformer Baseline ---")
         res_tf = train_one_model("transformer", tf_model, train_data, val_data, args, device, args.save_dir)
 
+    res_modern = None
+    modern_model = None
+    modern_params = 0
+    if args.only == "modern_transformer":
+        # Match dim divisible by 2 * heads (so head_dim is even for RoPE)
+        step_d = 2 * args.heads
+        modern_builder = lambda v, d, depth, h: ModernTransformerLM(v, dim=d, depth=depth, num_heads=h, tie_weights=True)
+        min_dm = max(step_d, ((max(32, args.dim - 64)) // step_d) * step_d)
+        best_m = None
+        for d_cand in range(min_dm, args.dim + 129, step_d):
+            cand = modern_builder(vocab_size, d_cand, args.depth, args.heads)
+            cp = count_params(cand)
+            diff = abs(cp - echo_params) / echo_params
+            if best_m is None or diff < best_m[0]:
+                best_m = (diff, d_cand, cp)
+        modern_dim, modern_params = best_m[1], best_m[2]
+        modern_model = modern_builder(vocab_size, modern_dim, args.depth, args.heads).to(device)
+        print(
+            f"Param Match | Echo v3: dim={args.dim} ({echo_params:,} params) | "
+            f"Modern Transformer (RoPE+SDPA): dim={modern_dim} ({modern_params:,} params)",
+            flush=True,
+        )
+        print("\n--- Treinando Modern Transformer (RoPE + SDPA + RMSNorm + SwiGLU) ---")
+        res_modern = train_one_model("modern_transformer", modern_model, train_data, val_data, args, device, args.save_dir)
+
     prompt = "Once upon a time, a little girl named Lily " if args.dataset == "tinystories" else "ROMEO:\n"
     gen_len = 64 if args.smoke else 256
 
     print("\n=== RESUMO FINAL ===")
     if res_echo is not None:
         txt_echo, tps_echo = generate_text(echo_v3, enc, prompt, gen_len, device, is_echo_v3=True, block_size=args.block_size)
-        print(f"Echo v3     | Params={echo_params:>10,} | Best Val={res_echo['best_val']:.3f} | PPL={res_echo['ppl']:6.2f} | PeakVRAM={res_echo['peak_vram_mb']:6.0f}MB | Gen={tps_echo:6.1f} tok/s")
+        print(f"Echo v3            | Params={echo_params:>10,} | Best Val={res_echo['best_val']:.3f} | PPL={res_echo['ppl']:6.2f} | PeakVRAM={res_echo['peak_vram_mb']:6.0f}MB | Gen={tps_echo:6.1f} tok/s")
         print(f"\n[Amostra Echo v3]\n{txt_echo[:400]}")
     if res_tf is not None:
         txt_tf, tps_tf = generate_text(tf_model, enc, prompt, gen_len, device, is_echo_v3=False, block_size=args.block_size)
-        print(f"Transformer | Params={tf_params:>10,} | Best Val={res_tf['best_val']:.3f} | PPL={res_tf['ppl']:6.2f} | PeakVRAM={res_tf['peak_vram_mb']:6.0f}MB | Gen={tps_tf:6.1f} tok/s")
+        print(f"Transformer        | Params={tf_params:>10,} | Best Val={res_tf['best_val']:.3f} | PPL={res_tf['ppl']:6.2f} | PeakVRAM={res_tf['peak_vram_mb']:6.0f}MB | Gen={tps_tf:6.1f} tok/s")
         print(f"\n[Amostra Transformer]\n{txt_tf[:400]}")
+    if res_modern is not None and modern_model is not None:
+        txt_m, tps_m = generate_text(modern_model, enc, prompt, gen_len, device, is_echo_v3=False, block_size=args.block_size)
+        print(f"Modern Transformer | Params={modern_params:>10,} | Best Val={res_modern['best_val']:.3f} | PPL={res_modern['ppl']:6.2f} | PeakVRAM={res_modern['peak_vram_mb']:6.0f}MB | Gen={tps_m:6.1f} tok/s")
+        print(f"\n[Amostra Modern Transformer]\n{txt_m[:400]}")
 
 
 if __name__ == "__main__":
