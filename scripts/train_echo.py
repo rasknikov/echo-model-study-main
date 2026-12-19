@@ -8,6 +8,7 @@ from echo.config import parse_args
 from echo.data.shakespeare import get_shakespeare_data
 from echo.data.vocab import build_vocab
 from echo.model.echo_v2 import EchoV2LLM
+from echo.model.echo_v3 import EchoV3LLM
 from echo.model.sizing import find_d_model
 from echo.training.loop import train_model
 from echo.utils.metrics import tokens_per_second
@@ -45,19 +46,30 @@ def main():
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    gamma_list = None
-    if args.gamma_list:
-        gamma_list = [float(x.strip()) for x in args.gamma_list.split(",") if x.strip()]
+    version = getattr(args, "model_version", "v2")
+    if version == "v3":
+        echo_builder = lambda vocab, d, depth, heads: EchoV3LLM(
+            vocab,
+            dim=d,
+            depth=depth,
+            num_heads=heads,
+            permanent_heads=args.permanent_heads,
+            chunk_size=args.chunk_size,
+        )
+    else:
+        gamma_list = None
+        if args.gamma_list:
+            gamma_list = [float(x.strip()) for x in args.gamma_list.split(",") if x.strip()]
 
-    echo_builder = lambda vocab, d, depth, heads: EchoV2LLM(
-        vocab,
-        dim=d,
-        depth=depth,
-        num_heads=heads,
-        gamma_min=args.gamma_min,
-        gamma_max=args.gamma_max,
-        gamma_list=gamma_list,
-    )
+        echo_builder = lambda vocab, d, depth, heads: EchoV2LLM(
+            vocab,
+            dim=d,
+            depth=depth,
+            num_heads=heads,
+            gamma_min=args.gamma_min,
+            gamma_max=args.gamma_max,
+            gamma_list=gamma_list,
+        )
 
     echo_d, echo_p = find_d_model(
         args.target_params,
@@ -71,7 +83,7 @@ def main():
 
     print("=== PARAM MATCH ===")
     print(f"targe={args.target_params} params")
-    print(f"ECHO v2 d_model={echo_d} params= {echo_p}")
+    print(f"ECHO {version} d_model={echo_d} params= {echo_p}")
 
     echo_opt = torch.optim.AdamW(echo.parameters(), lr=args.lr)
     echo_sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -80,7 +92,7 @@ def main():
         patience=2
     )
 
-    print("\n=== TRAIN ECHO V2 ===")
+    print(f"\n=== TRAIN ECHO {version.upper()} ===")
     echo_val, echo_peak = train_model(
         echo,
         echo_opt,
@@ -102,7 +114,8 @@ def main():
     print("Model | Params | PPL | PeakMem(MB) | Tokens/s")
     print("----- | ------ | --- | ----------- | --------")
     print(
-        "ECHOv2 | {:7d} | {:5.2f} | {:11.2f} | {:8.2f}".format(
+        "ECHO{} | {:7d} | {:5.2f} | {:11.2f} | {:8.2f}".format(
+            version,
             echo_p,
             math.exp(min(20, echo_val)),
             echo_peak,

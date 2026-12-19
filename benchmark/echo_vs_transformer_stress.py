@@ -8,7 +8,9 @@ import torch
 import torch.nn as nn
 
 from echo.model.attention import MultiFreqResonantAttention
+from echo.model.attention_v3 import EchoV3HolographicDeltaAttention
 from echo.model.block import EchoBlock
+from echo.model.echo_v3 import EchoV3Block
 from echo.utils.metrics import count_params
 from transformer_baseline.model.attention import CausalSelfAttention
 from transformer_baseline.model.block import TransformerBlock
@@ -62,13 +64,29 @@ def clear_device_cache(device):
         torch.cuda.empty_cache()
 
 
-def build_model(variant, dim, heads, block_size, depth):
+def build_model(variant, dim, heads, block_size, depth, permanent_heads=1, chunk_size=32):
     if variant == "echo_attention":
         return MultiFreqResonantAttention(dim, num_heads=heads)
+    if variant == "echo_v3_attention":
+        return EchoV3HolographicDeltaAttention(
+            dim, num_heads=heads, permanent_heads=permanent_heads, chunk_size=chunk_size
+        )
     if variant == "transformer_attention":
         return CausalSelfAttention(dim, num_heads=heads, block_size=block_size)
     if variant == "echo_block":
         return ModuleStack([EchoBlock(dim, heads) for _ in range(depth)])
+    if variant == "echo_v3_block":
+        return ModuleStack(
+            [
+                EchoV3Block(
+                    dim,
+                    num_heads=heads,
+                    permanent_heads=permanent_heads,
+                    chunk_size=chunk_size,
+                )
+                for _ in range(depth)
+            ]
+        )
     if variant == "transformer_block":
         return ModuleStack([TransformerBlock(dim, heads, block_size) for _ in range(depth)])
     raise ValueError(f"unknown benchmark variant: {variant}")
@@ -81,6 +99,17 @@ def select_variants(mode):
         return ["echo_block", "transformer_block"]
     if mode == "all":
         return ["echo_attention", "transformer_attention", "echo_block", "transformer_block"]
+    if mode == "v3":
+        return ["echo_v3_attention", "echo_v3_block"]
+    if mode == "all_v3":
+        return [
+            "echo_attention",
+            "echo_v3_attention",
+            "transformer_attention",
+            "echo_block",
+            "echo_v3_block",
+            "transformer_block",
+        ]
     raise ValueError(f"unknown mode: {mode}")
 
 
@@ -141,6 +170,9 @@ def run_benchmark(args):
     print("Variant | Context | Params | Time(s) | PeakMem(MB) | Tokens/s | Status")
     print("------- | ------- | ------ | ------- | ----------- | -------- | ------")
 
+    permanent_heads = getattr(args, "permanent_heads", 1)
+    chunk_size = getattr(args, "chunk_size", 32)
+
     for context_size in contexts:
         for variant in variants:
             model = None
@@ -151,6 +183,8 @@ def run_benchmark(args):
                     heads=args.heads,
                     block_size=context_size,
                     depth=args.depth,
+                    permanent_heads=permanent_heads,
+                    chunk_size=chunk_size,
                 ).to(device)
                 params = count_params(model)
                 metrics = benchmark_model(
@@ -218,10 +252,17 @@ def run_benchmark(args):
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--contexts", type=str, default="512,1024,2048")
-    parser.add_argument("--mode", type=str, default="all", choices=["all", "attention", "block"])
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="all",
+        choices=["all", "attention", "block", "v3", "all_v3"],
+    )
     parser.add_argument("--dim", type=int, default=176)
     parser.add_argument("--heads", type=int, default=4)
     parser.add_argument("--depth", type=int, default=4)
+    parser.add_argument("--permanent-heads", type=int, default=1)
+    parser.add_argument("--chunk-size", type=int, default=32)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--reps", type=int, default=5)

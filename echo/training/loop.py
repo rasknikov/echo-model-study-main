@@ -6,6 +6,7 @@ from echo.utils.metrics import project_phases
 from echo.training.losses import estimate_loss
 from echo.training.checkpoint import save_checkpoint
 from echo.utils.logging import log_row
+from echo.utils.niah_eval import evaluate_in_context_niah
 import torch.nn.functional as F
 import math
 import os
@@ -26,8 +27,17 @@ def train_model(model, optimizer, scheduler, train_data, val_data, args, device)
         mem_tracker = MemoryTracker()
         mem_tracker.start()
 
-    log_path = os.path.join(args.save_dir, "echo_v2_log.csv")
-    ckpt_path = os.path.join(args.save_dir, "echo_v2_best.pt")
+    version = getattr(args, "model_version", "v2")
+    model_tag = f"ECHO {version.upper()}"
+    niah_eval = bool(getattr(args, "niah_eval", False))
+    niah_seq_len = int(getattr(args, "niah_seq_len", 256))
+    niah_batches = int(getattr(args, "niah_batches", 16))
+
+    log_path = os.path.join(args.save_dir, f"echo_{version}_log.csv")
+    ckpt_path = os.path.join(args.save_dir, f"echo_{version}_best.pt")
+    log_header = ["iter", "train_loss", "val_loss", "ppl", "lr", "elapsed_s"]
+    if niah_eval:
+        log_header = log_header + ["niah_acc", "niah_loss"]
 
     for it in range(args.max_iters):
         xb, yb = get_batch(train_data, args.block_size, args.batch_size, device)
@@ -51,9 +61,25 @@ def train_model(model, optimizer, scheduler, train_data, val_data, args, device)
             lr = optimizer.param_groups[0]["lr"]
             elapsed = time.perf_counter() - start_time
 
-            print(f"[ECHO V2] iter {it:4d} | train {train_loss:.4f} | val {val_loss:.4f} | ppl {ppl:.2f} | lr {lr:.2e}")
+            row = [it, train_loss, val_loss, ppl, lr, elapsed]
+            niah_msg = ""
+            if niah_eval:
+                niah = evaluate_in_context_niah(
+                    model,
+                    val_data,
+                    seq_len=niah_seq_len,
+                    batch_size=niah_batches,
+                    device=device,
+                )
+                row.extend([niah["acc"], niah["loss"]])
+                niah_msg = f" | niah_acc {niah['acc']:5.1f}% | niah_loss {niah['loss']:.4f}"
 
-            log_row(log_path, [it, train_loss, val_loss, ppl, lr, elapsed])
+            print(
+                f"[{model_tag}] iter {it:4d} | train {train_loss:.4f} | val {val_loss:.4f}"
+                f" | ppl {ppl:.2f} | lr {lr:.2e}{niah_msg}"
+            )
+
+            log_row(log_path, row, header=log_header)
 
             scheduler.step(val_loss)
 
@@ -70,7 +96,7 @@ def train_model(model, optimizer, scheduler, train_data, val_data, args, device)
             else:
                 bad_count += 1
                 if bad_count >= args.early_stop_patience:
-                    print(f"[ECHO V2] early stop at iter {it}")
+                    print(f"[{model_tag}] early stop at iter {it}")
 
                     break
 

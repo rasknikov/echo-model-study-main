@@ -9,13 +9,21 @@ from echo.model.attention_v3 import EchoV3HolographicDeltaAttention
 
 
 class EchoV3Block(nn.Module):
-    def __init__(self, dim: int, num_heads: int = 4, permanent_heads: int = 1, mlp_mult: int = 4) -> None:
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int = 4,
+        permanent_heads: int = 1,
+        mlp_mult: int = 4,
+        chunk_size: int = 32,
+    ) -> None:
         super().__init__()
         self.ln1 = nn.LayerNorm(dim)
         self.attn = EchoV3HolographicDeltaAttention(
             dim=dim,
             num_heads=num_heads,
             permanent_heads=permanent_heads,
+            chunk_size=chunk_size,
         )
         self.ln2 = nn.LayerNorm(dim)
         self.ffwd = nn.Sequential(
@@ -44,6 +52,7 @@ class EchoV3LLM(nn.Module):
         num_heads: int = 4,
         permanent_heads: int = 1,
         mlp_mult: int = 4,
+        chunk_size: int = 32,
     ) -> None:
         super().__init__()
         self.token_emb = nn.Embedding(vocab_size, dim)
@@ -54,6 +63,7 @@ class EchoV3LLM(nn.Module):
                     num_heads=num_heads,
                     permanent_heads=permanent_heads,
                     mlp_mult=mlp_mult,
+                    chunk_size=chunk_size,
                 )
                 for _ in range(depth)
             ]
