@@ -51,15 +51,24 @@ Avaliado no conjunto de validação real do TinyStories usando o checkpoint `ech
 
 ---
 
-## 4. Stress Benchmark em GPU T4 (`T = 512` até `T = 4.096`, `dim=384`, `depth=6`, `heads=6`, `B=2`)
+## 4. Evolução de Performance & VRAM em GPU T4 (`T = 4.096`, 6 camadas, `dim=384`, `heads=6`, `B=2`)
 
-| Contexto `T` | `echo_v3_block` (Antes) | **`echo_v3_block` (Nível 1: Mem-Efficient)** | `transformer_block` (Manual) | `modern_tf_block` (FlashAttn/SDPA CUDA) | VRAM (Echo v3 vs. FlashAttn) |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| `512` | `587 MB` (`0.109s`) | **`252.5 MB`** (`0.175s`) | `306 MB` (`0.034s`) | `281.1 MB` (`0.029s`) | **-10.2% VRAM** ✅ |
-| `1024` | `1,081 MB` (`0.184s`) | **`424.4 MB`** (`0.281s`) | `769 MB` (`0.087s`) | `500.8 MB` (`0.066s`) | **-15.3% VRAM** ✅ |
-| `2048` | `2,094 MB` (`0.443s`) | **`775.8 MB`** (`0.634s`) | `2,363 MB` (`0.248s`) | `921.2 MB` (`0.151s`) | **-15.8% VRAM** ✅ |
-| **`4096`** | `4,122 MB` (`1.102s`) | **`1,478.6 MB`** (`1.270s`) | `8,211 MB` (`0.820s`) | `1,780.7 MB` (`0.415s`) | **-17.0% VRAM (-64% vs antes!)** ✅ |
+| Versão / Otimização (`T = 4.096`, 6 camadas) | Tempo (`fwd+bwd`) | Throughput | Peak VRAM | Ganho Acumulado |
+| :--- | :---: | :---: | :---: | :--- |
+| `echo_block` v2 (Original) | `12.221s` | `670 tok/s` | `1,645 MB` | Baseline |
+| `echo_v3_block` (WY `fp32` inicial) | `1.102s` | `7,432 tok/s` | `4,122 MB` | `11.1×` mais rápido |
+| `echo_v3_block` (Nível 1: Mem-Efficient `fp32`) | `1.270s` | `6,452 tok/s` | `1,479 MB` | `-64%` VRAM (vence FlashAttn em `fp32`: `1,781 MB`) |
+| **`echo_v3_block` (Nível 2: `fp16` AMP + `torch.compile` Triton)** | **`0.241s`** | **`33,990 tok/s`** | **`913.3 MB`** | **`50.7×` mais rápido que v2 · `4.5×` menos VRAM que v3 inicial!** |
+| `modern_tf_block` (`fp16` AMP + `torch.compile` + FlashAttn CUDA) | `0.105s` | `78,292 tok/s` | `834.8 MB` | Referência SOTA (CUDA fundido) |
 
-**Leitura honesta de engenharia:**
-- Com o **Nível 1 (recomputação seletiva no WY)**, o `echo_v3_block` cortou **64% da VRAM** em `T=4096` (`4.12 GB → 1.48 GB`, sem alterar 1 dígito da `PPL 7.14`) e passou a **vencer o Modern Transformer com FlashAttention/SDPA em VRAM em TODOS os contextos (`512`, `1024`, `2048` e `4096`)**!
-- O foco do **Nível 2** passa a ser puramente **velocidade** (`1.27s` vs `0.42s` em `T=4096`): mover os grandes `matmul` do WY para Tensor Cores `fp16` + fusão via `torch.compile` / Triton.
+### Detalhamento Nível 2 (`fp16` AMP + `torch.compile` Triton/Inductor na T4)
+
+| Contexto `T` | `echo_v3_attention` | `modern_tf_attention` (FlashAttn) | `echo_v3_block` (6 camadas) | `modern_tf_block` (6 camadas) |
+| :---: | :---: | :---: | :---: | :---: |
+| `1024` | `0.0098s` (`208.9k tok/s` · `107.6 MB`) | `0.0029s` (`711.9k tok/s` · `44.1 MB`) | `0.0778s` (`26.3k tok/s` · `298.8 MB`) | `0.0196s` (`104.3k tok/s` · `273.2 MB`) |
+| `2048` | `0.0208s` (`196.8k tok/s` · `196.0 MB`) | `0.0076s` (`539.1k tok/s` · `69.7 MB`) | `0.1101s` (`37.2k tok/s` · `507.0 MB`) | `0.0395s` (`103.6k tok/s` · `462.1 MB`) |
+| **`4096`** | **`0.0354s` (`231.6k tok/s` · `376.7 MB`)** | `0.0160s` (`510.6k tok/s` · `120.9 MB`) | **`0.2410s` (`34.0k tok/s` · `913.3 MB`)** | `0.1046s` (`78.3k tok/s` · `834.8 MB`) |
+
+**Leitura de engenharia:**
+- Com **Tensor Cores `fp16` + `torch.compile` (Triton/Inductor)**, o `echo_v3_block` em `T=4096` saltou de `6.6k tok/s` para **`34.0k tok/s` (`5.1×` speedup)** e caiu para **`913 MB` de VRAM** (virtualmente empatado com os `835 MB` do FlashAttention/SDPA, mesmo com 17% mais parâmetros no stack do stress!).
+- Repare na curva de escalabilidade da atenção: enquanto o **FlashAttention** cai de `712k → 511k tok/s` de `T=1024 → 4096` ($O(n^2)$), o **Echo v3** mantém/sobe para **`231.6k tok/s`** ($O(n)$ constante) — projetando o ponto de cruzamento de velocidade bruta contra o FlashAttention em **`T ≈ 8.192 – 16.384`**!

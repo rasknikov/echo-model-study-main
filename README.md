@@ -25,14 +25,15 @@ Estudo experimental e implementação em PyTorch de uma arquitetura de modelo de
 | `T = 2.048` | `4×` | `1.946` | `7.00` |
 | **`T = 4.096`** | **`8×`** | **`1.850`** | **`6.36`** |
 
-### Stress VRAM em GPU T4 (`6` camadas, `dim=384`, `heads=6`, `B=2`)
+### Evolução de Velocidade & VRAM em GPU T4 (`T = 4.096`, `6` camadas, `dim=384`, `heads=6`, `B=2`)
 
-| Contexto (`T`) | Echo v3 (`memory_efficient=True`) | Modern Transformer (FlashAttn/SDPA) | Economia Echo v3 |
-| :---: | :---: | :---: | :---: |
-| `T = 512` | **`252.5 MB`** | `281.1 MB` | **-10.2% VRAM** |
-| `T = 1.024` | **`424.4 MB`** | `500.8 MB` | **-15.3% VRAM** |
-| `T = 2.048` | **`775.8 MB`** | `921.2 MB` | **-15.8% VRAM** |
-| **`T = 4.096`** | **`1,478.6 MB`** | `1,780.7 MB` | **-17.0% VRAM** |
+| Versão (`T = 4.096`, 6 camadas) | Tempo (`fwd+bwd`) | Throughput | Peak VRAM |
+| :--- | :---: | :---: | :---: |
+| `echo_block` v2 (Original) | `12.221s` | `670 tok/s` | `1,645 MB` |
+| `echo_v3_block` (WY `fp32` inicial) | `1.102s` | `7,432 tok/s` | `4,122 MB` |
+| `echo_v3_block` (Nível 1: Mem-Efficient `fp32`) | `1.270s` | `6,452 tok/s` | `1,479 MB` *(vence FlashAttn `1,781 MB` em `fp32`)* |
+| **`echo_v3_block` (Nível 2: `fp16` AMP + `torch.compile`)** | **`0.241s`** | **`33,990 tok/s`** | **`913.3 MB`** *(**`50.7×`** mais rápido que v2, **`4.5×`** menos VRAM que v3 inicial)* |
+| `modern_tf_block` (`fp16` AMP + `torch.compile` + FlashAttn) | `0.105s` | `78,292 tok/s` | `834.8 MB` |
 
 ### Needle in a Haystack (NIAH) Zero-Shot até `64×` (`T = 64 → T = 4.096`)
 
