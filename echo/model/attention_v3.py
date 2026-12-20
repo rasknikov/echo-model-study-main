@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
+from echo.model.triton_delta import delta_chunk_recurrence
 
 
 class EchoV3HolographicDeltaAttention(nn.Module):
@@ -31,6 +32,7 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         chunk_size: int = 32,
         memory_efficient: bool = True,
         window_chunks: int = 8,
+        use_triton: bool = True,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -50,6 +52,7 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         self.chunk_size = chunk_size
         self.memory_efficient = memory_efficient
         self.window_chunks = window_chunks
+        self.use_triton = use_triton
 
         # Short causal local depthwise conv for binding adjacent (Key, Value) tokens
         self.local_conv = nn.Conv1d(
@@ -219,20 +222,16 @@ class EchoV3HolographicDeltaAttention(nn.Module):
 
             d_end = torch.exp(cs[..., -1:] - cs)             # (B, H, N, C)
             K_end = (d_end.unsqueeze(-1) * K.float()).transpose(-1, -2).to(orig_dtype)
-            G_end = G[..., -1].unsqueeze(-1).unsqueeze(-1)   # (B, H, N, 1, 1) fp32
+            G_end = G[..., -1]                               # (B, H, N) fp32
             del cs, cs_prev, d_end, G, K
 
-            # Inter-chunk recurrence: GEMMs in orig_dtype (Tensor Cores), S accumulated in fp32
-            S = torch.cat([S_re.float(), S_im.float()], dim=2)  # (B, H, 2d, d) fp32
-            ys = []
-            for n in range(N):
-                S_c = S.to(orig_dtype)
-                delta_n = U[:, :, n] - torch.matmul(W[:, :, n], S_c)
-                y_n = torch.matmul(GQ[:, :, n], S_c) + torch.matmul(M[:, :, n], delta_n)
-                ys.append(y_n)
-                S = G_end[:, :, n] * S + torch.matmul(K_end[:, :, n], delta_n).float()
+            # Inter-chunk recurrence: Fused Triton kernel on CUDA (Echo v3 Turbo) or PyTorch fallback
+            S0 = torch.cat([S_re.float(), S_im.float()], dim=2)  # (B, H, 2d, d) fp32
+            Y, S = delta_chunk_recurrence(
+                U, W, GQ, M, K_end, G_end, S0, use_triton=self.use_triton
+            )
 
-            y = torch.cat(ys, dim=2)[:, :, :T, :].transpose(1, 2).reshape(B, T, H * d)
+            y = Y.reshape(B, H, T_pad, d)[:, :, :T, :].transpose(1, 2).reshape(B, T, H * d)
             S_re_out, S_im_out = S.split(d, dim=2)
 
         return y.to(orig_dtype), (S_re_out.to(orig_dtype), S_im_out.to(orig_dtype))
