@@ -17,14 +17,14 @@ Estudo experimental e implementação em PyTorch de uma arquitetura de modelo de
 
 ![Echo v3+ vs Echo v3 vs Classic vs Modern Transformer T4 4-Way](benchmark/colab_t4_4way.png)
 
-### Extrapolação Zero-Shot em Texto Real (`TinyStories`, treinado apenas em `T = 512`)
+### Extrapolação Zero-Shot em Texto Real (`TinyStories`, treinados apenas em `T = 512`)
 
-| Contexto (`T`) | Extrapolação | Echo v3 Val Loss | Echo v3 Perplexidade (`PPL`) |
-| :---: | :---: | :---: | :---: |
-| `T = 512` | `1×` | `1.991` | `7.32` |
-| `T = 1.024` | `2×` | `1.980` | `7.24` |
-| `T = 2.048` | `4×` | `1.946` | `7.00` |
-| **`T = 4.096`** | **`8×`** | **`1.850`** | **`6.36`** |
+| Contexto (`T`) | Extrapolação | 🏆 **Echo v3+ (`RMSNorm+SwiGLU`)** | **Modern Transformer (`RoPE+SDPA`)** | Razão de PPL |
+| :---: | :---: | :---: | :---: | :---: |
+| `T = 512` | `1×` | **`1.968` (`PPL 7.15`)** | `2.043` (`PPL 7.71`) | `1.08×` melhor |
+| `T = 1.024` | `2×` | **`1.949` (`PPL 7.02`)** | `2.319` (`PPL 10.17`) | `1.45×` melhor |
+| `T = 2.048` | `4×` | **`1.908` (`PPL 6.74`)** | `2.883` (`PPL 17.86`) | `2.65×` melhor |
+| **`T = 4.096`** | **`8×`** | **`1.802` (`PPL 6.06`)** | `3.396` (`PPL 29.85`) | **`4.93×` melhor!** |
 
 ### Evolução de Velocidade & VRAM em GPU T4 (`T = 4.096`, `6` camadas, `dim=384`, `heads=6`, `B=2`)
 

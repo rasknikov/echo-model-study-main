@@ -28,18 +28,18 @@
 
 ---
 
-## 2. Extrapolação Zero-Shot em Texto Real (`T = 512 → T = 4.096`, `8×` o contexto de treino!)
+## 2. Duelo Final: Extrapolação Zero-Shot em Texto Real (`T = 512 → T = 4.096`, `8×` o contexto de treino!)
 
-Avaliado no conjunto de validação real do TinyStories usando o checkpoint `echo_v3_best.pt` **treinado exclusivamente em `T = 512`**:
+Avaliado no conjunto de validação real do TinyStories usando os dois campeões **treinados exclusivamente em `T = 512`** (`echo_v3_plus_best.pt` vs. `modern_transformer_best.pt`):
 
-| Contexto de Avaliação (`T`) | Extrapolação | Echo v3 Val Loss (`PPL`) | Transformer Clássico |
-| :---: | :---: | :---: | :---: |
-| `T = 512` | `1×` | `1.991` (`PPL 7.32`) | `2.182` (`PPL 8.87`) |
-| `T = 1.024` | `2×` | **`1.980`** (`PPL 7.24`) | *N/A (excede `block_size=512`)* |
-| `T = 2.048` | `4×` | **`1.946`** (`PPL 7.00`) | *N/A (excede `block_size=512`)* |
-| **`T = 4.096`** | **`8×`** | **`1.850` (`PPL 6.36`)** | *N/A (excede `block_size=512`)* |
+| Contexto (`T`) | Extrapolação | 🏆 **Echo v3+ (`RMSNorm+SwiGLU`)** | **Modern Transformer (`RoPE+SDPA`)** | Vantagem Echo v3+ |
+| :---: | :---: | :---: | :---: | :---: |
+| `T = 512` | `1×` | **`1.968` (`PPL 7.15`)** | `2.043` (`PPL 7.71`) | `1.08×` menor PPL |
+| `T = 1.024` | `2×` | **`1.949` (`PPL 7.02`)** | `2.319` (`PPL 10.17`) | `1.45×` menor PPL |
+| `T = 2.048` | `4×` | **`1.908` (`PPL 6.74`)** | `2.883` (`PPL 17.86`) | `2.65×` menor PPL |
+| **`T = 4.096`** | **`8×`** | **`1.802` (`PPL 6.06`)** | `3.396` (`PPL 29.85`) | **`4.93×` menor PPL!** |
 
-> **Destaque científico:** Em vez de degradar ao extrapolar `8×` além do tamanho de treino, o **Echo v3 continuou melhorando a perplexidade monotonicamente (`7.32 → 7.24 → 7.00 → 6.36`)**, aproveitando o contexto longo real com estado de tamanho fixo!
+> **Destaque científico:** Comportamento clássico de livro-texto! O **RoPE padrão** (sem YaRN/NTK) degrada severamente ao extrapolar `4×–8×` porque encontra ângulos de rotação fora da distribuição de treino (`PPL 7.71 → 29.85`). Já o **Echo v3+** (sem embedding posicional, com estado holográfico Delta + cabeça permanente $\gamma \equiv 1.0$) é **invariante a comprimento** e **melhorou continuamente a perplexidade (`7.15 → 7.02 → 6.74 → 6.06`)** até `8×` o contexto de treino!
 
 ---
 
