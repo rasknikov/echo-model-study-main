@@ -34,7 +34,23 @@
 
 ---
 
-## 2. Arquivos de Referência do Echo v3 / v3 Turbo (Base Intacta)
+## 2. Resultado da Ablação v4-alpha (GQA `6 → 3` + `conv=4` + `o_gate`, T4 TinyStories)
+
+| Modelo | Parâmetros | Best Val (`T=512`) | PPL (`T=512`) | Extrapolação `T=4096` (`8×`) | Atenção VRAM (`T=16K`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 🏆 **Echo v3+** (`6` chaves independentes, `RMSNorm+SwiGLU`) | `31.74M` | **`1.933`** | **`6.91`** | **`PPL 6.06`** (`1.802`) | `109.7 MB` |
+| **Echo v4-alpha** (`GQA 3` chaves, `conv=4`, `o_gate`) | `31.29M` | `1.970` | `7.17` | `PPL 6.16` (`1.818`) | **`96.4 MB`** |
+| **Modern Transformer** (`RoPE+SDPA+RMSNorm+SwiGLU`) | `31.20M` | `1.965` | `7.14` | `PPL 29.85` (`3.396`) | `203.8 MB` |
+
+![Echo v4 vs Echo v3+ vs Modern Transformer](benchmark/colab_t4_v4_comparison.png)
+
+**Lição empírica registrada:**
+- Compartilhar chaves complexas (`GQA 6 → 3`) economizou `12%` de VRAM na atenção (`96.4 MB` em `T=16K`, `2.1×` menos que o FlashAttention), **mas custou `+0.26` de PPL (`6.91 → 7.17`)**, porque na Regra Delta cada cabeça precisa de sua própria chave `k_t` para escrever/apagar sua matriz $S_t$ sem interferência.
+- **Decisão para v4-beta:** reverter GQA (manter `num_kv_heads = num_heads`!) e atacar os verdadeiros multiplicadores de qualidade e velocidade.
+
+---
+
+## 3. Arquivos de Referência do Echo v3 / v3 Turbo (Base Intacta)
 
 - `echo/model/attention_v3.py` — Atenção Echo v3 (Chunkwise WY + Windowed Streaming + integração Triton).
 - `echo/model/triton_delta.py` — Kernel Triton fundido para recorrência inter-chunk WY (Echo v3 Turbo).
