@@ -30,6 +30,7 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         conv_kernel: int = 2,
         chunk_size: int = 32,
         memory_efficient: bool = True,
+        window_chunks: int = 4,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -38,6 +39,8 @@ class EchoV3HolographicDeltaAttention(nn.Module):
             raise ValueError("permanent_heads must be between 0 and num_heads")
         if chunk_size < 1:
             raise ValueError("chunk_size must be >= 1")
+        if window_chunks < 1:
+            raise ValueError("window_chunks must be >= 1")
 
         self.dim = dim
         self.num_heads = num_heads
@@ -46,6 +49,7 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         self.conv_kernel = conv_kernel
         self.chunk_size = chunk_size
         self.memory_efficient = memory_efficient
+        self.window_chunks = window_chunks
 
         # Short causal local depthwise conv for binding adjacent (Key, Value) tokens
         self.local_conv = nn.Conv1d(
@@ -338,6 +342,34 @@ class EchoV3HolographicDeltaAttention(nn.Module):
             and torch.is_grad_enabled()
             and use_chunkwise
         )
+
+        # Windowed Chunk Streaming: process at most `window_chunks * chunk_size` tokens
+        # at a time, carrying only the compact O(1) boundary state (S_re, S_im, conv_state).
+        # Caps WY intermediate VRAM to O(window_chunks) regardless of sequence length T!
+        window_tokens = self.window_chunks * self.chunk_size
+        if use_chunkwise and self.memory_efficient and T > window_tokens:
+            outs = []
+            for start in range(0, T, window_tokens):
+                x_w = x[:, start : start + window_tokens]
+                if use_ckpt:
+                    out_w, S_re, S_im, conv_state = grad_checkpoint(
+                        self._forward_core,
+                        x_w,
+                        S_re,
+                        S_im,
+                        conv_state,
+                        True,
+                        use_reentrant=False,
+                    )
+                else:
+                    out_w, S_re, S_im, conv_state = self._forward_core(
+                        x_w, S_re, S_im, conv_state, True
+                    )
+                outs.append(out_w)
+            out = torch.cat(outs, dim=1)
+            if return_state:
+                return out, (S_re, S_im, conv_state)
+            return out
 
         if use_ckpt and not return_state:
             return grad_checkpoint(
