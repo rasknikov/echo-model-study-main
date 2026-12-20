@@ -46,7 +46,12 @@
 
 **Lição empírica registrada:**
 - Compartilhar chaves complexas (`GQA 6 → 3`) economizou `12%` de VRAM na atenção (`96.4 MB` em `T=16K`, `2.1×` menos que o FlashAttention), **mas custou `+0.26` de PPL (`6.91 → 7.17`)**, porque na Regra Delta cada cabeça precisa de sua própria chave `k_t` para escrever/apagar sua matriz $S_t$ sem interferência.
-- **Decisão para v4-beta:** reverter GQA (manter `num_kv_heads = num_heads`!) e atacar os verdadeiros multiplicadores de qualidade e velocidade.
+- **Kernel Triton WY Prep + Inversão na SRAM (`triton_wy_prep.py`):** validado em `1.97e-06` (`fp32`) e `1.22e-04` (`fp16`), baixou a VRAM da atenção em `T=16.384` para **`90.7 MB`** (`window_chunks=8`, `2.25×` menos que FlashAttention `203.8 MB`) e dobrou a velocidade do bloco em `T=16.384` (`3.28s → 1.68s`, `9.8k tok/s` constantes com `window_chunks=32`, sem `torch.compile`).
+- **Comparativo Sincero v3+ vs. v4:**
+  - **Qualidade (`PPL` e Extrapolação):** 🏆 **Echo v3+** (`PPL 6.91` em `512` e `6.06` em `4096` vs. `7.17` e `6.16` do v4 com GQA).
+  - **Velocidade de treino em `T=512`:** 🏆 **Echo v3+ com `--compile`** (`25.3k tok/s` e `5.99 GB` VRAM vs. `10.3k tok/s` e `6.14 GB` do v4 sem compile).
+  - **Eficiência de Kernel & VRAM em `T=16.384` (eager):** 🏆 **Echo v4 Full Triton** (`90.7 MB` na atenção e `1.68s` no bloco com `w=32` vs. `109.7 MB` e `3.38s` do v3 Turbo).
+  - **Decisão para v4-beta:** combinar **chaves independentes do v3+** (sem GQA) com o **kernel Triton WY Prep do v4** + testar $\beta_t \in (0, 2)$ (Householder) e/ou modo híbrido `5 Echo + 1 Sliding-Window`.
 
 ---
 
