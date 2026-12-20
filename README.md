@@ -26,6 +26,14 @@ Estudo experimental e implementação em PyTorch de uma arquitetura de modelo de
 | `T = 2.048` | `4×` | **`1.908` (`PPL 6.74`)** | `2.883` (`PPL 17.86`) | `2.65×` melhor |
 | **`T = 4.096`** | **`8×`** | **`1.802` (`PPL 6.06`)** | `3.396` (`PPL 29.85`) | **`4.93×` melhor!** |
 
+### VRAM em Contexto Longo na GPU T4 (`Windowed Chunk Streaming`, `fp16` AMP, `B=1`, PyTorch puro)
+
+| Contexto (`T`) | `echo_v3_attention` | `modern_tf_attention` (FlashAttn) | `echo_v3_block` (6 camadas) | `modern_tf_block` (6 camadas) | Economia Echo v3 |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `T = 4.096` | **`68.6 MB`** | `68.8 MB` | **`396.1 MB`** | `614.0 MB` | **-35.5% bloco** |
+| `T = 8.192` | **`81.4 MB`** | `117.5 MB` | **`697.3 MB`** | `1,131.7 MB` | **-30.7% atenção · -38.4% bloco** |
+| **`T = 16.384`** | **`106.9 MB`** | `215.8 MB` | **`1,286.0 MB`** | `2,185.2 MB` | **`-50.5%` atenção · `-41.1%` bloco!** |
+
 ### Evolução de Velocidade & VRAM em GPU T4 (`T = 4.096`, `6` camadas, `dim=384`, `heads=6`, `B=2`)
 
 | Versão (`T = 4.096`, 6 camadas) | Tempo (`fwd+bwd`) | Throughput | Peak VRAM |

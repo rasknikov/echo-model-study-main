@@ -72,6 +72,14 @@ Avaliado no conjunto de validação real do TinyStories usando os dois campeões
 | `2048` | `0.0208s` (`196.8k tok/s` · `196.0 MB`) | `0.0076s` (`539.1k tok/s` · `69.7 MB`) | `0.1101s` (`37.2k tok/s` · `507.0 MB`) | `0.0395s` (`103.6k tok/s` · `462.1 MB`) |
 | **`4096`** | **`0.0354s` (`231.6k tok/s` · `376.7 MB`)** | `0.0160s` (`510.6k tok/s` · `120.9 MB`) | **`0.2410s` (`34.0k tok/s` · `913.3 MB`)** | `0.1046s` (`78.3k tok/s` · `834.8 MB`) |
 
+### Detalhamento Windowed Chunk Streaming (`window_chunks=8`, `fp16` AMP, `B=1`, PyTorch puro — sem Triton, sem GQA)
+
+| Contexto `T` | `echo_v3_attention` | `modern_tf_attention` (FlashAttn) | `echo_v3_block` (6 camadas) | `modern_tf_block` (6 camadas) | Economia VRAM (v3 vs. FlashAttn) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `4.096` | **`68.6 MB`** | `68.8 MB` | **`396.1 MB`** | `614.0 MB` | **-35.5% bloco** |
+| `8.192` | **`81.4 MB`** *(era `376 MB`)* | `117.5 MB` | **`697.3 MB`** | `1,131.7 MB` | **-30.7% atenção · -38.4% bloco** |
+| **`16.384`** | **`106.9 MB`** *(era `732 MB` — **-85.4%**!)* | `215.8 MB` | **`1,286.0 MB`** | `2,185.2 MB` | **`-50.5%` atenção (metade!) · `-41.1%` bloco!** |
+
 **Leitura de engenharia:**
-- Com **Tensor Cores `fp16` + `torch.compile` (Triton/Inductor)**, o `echo_v3_block` em `T=4096` saltou de `6.6k tok/s` para **`34.0k tok/s` (`5.1×` speedup)** e caiu para **`913 MB` de VRAM** (virtualmente empatado com os `835 MB` do FlashAttention/SDPA, mesmo com 17% mais parâmetros no stack do stress!).
-- Repare na curva de escalabilidade da atenção: enquanto o **FlashAttention** cai de `712k → 511k tok/s` de `T=1024 → 4096` ($O(n^2)$), o **Echo v3** mantém/sobe para **`231.6k tok/s`** ($O(n)$ constante) — projetando o ponto de cruzamento de velocidade bruta contra o FlashAttention em **`T ≈ 8.192 – 16.384`**!
+- Com **Windowed Chunk Streaming** (100% PyTorch puro, sem Triton e sem GQA), a atenção do Echo v3 caiu de **`731.8 MB` → `106.9 MB`** em `T=16.384` (**`6.8×` menos VRAM**), usando **metade da VRAM do FlashAttention CUDA** (`106.9 MB` vs `215.8 MB`) e cortando **41% da VRAM do bloco completo de 6 camadas** (`1.26 GB` vs `2.13 GB`), preservando `PPL = 6.91 / 6.06` intactas!
+- Com **Tensor Cores `fp16` + `torch.compile` (Triton/Inductor)**, o `echo_v3_block` em `T=4096` saltou de `6.6k tok/s` para **`34.0k tok/s` (`5.1×` speedup)** e caiu para **`913 MB` de VRAM** (`B=2`).
