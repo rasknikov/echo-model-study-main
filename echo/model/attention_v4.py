@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from echo.model.triton_delta import delta_chunk_recurrence
+from echo.model.triton_wy_prep import wy_prep
 
 
 class EchoV4Attention(nn.Module):
@@ -172,51 +173,30 @@ class EchoV4Attention(nn.Module):
             g = g.reshape(B, H, N, C)
             b = b.reshape(B, H, N, C)
 
-            log_g = torch.log(g.clamp(min=1e-7))
-            cs = torch.cumsum(log_g, dim=-1)
-            cs_prev = F.pad(cs[..., :-1], (1, 0), value=0.0)
-            G = torch.exp(cs)
-            G_prev = torch.exp(cs_prev)
-
-            tril_strict = torch.tril(
-                torch.ones(C, C, device=K.device, dtype=torch.bool), diagonal=-1
+            # Fused Triton WY prep + exact SRAM triangular inversion (1 launch!)
+            T_inv, M, G, G_prev, d_end, G_end = wy_prep(
+                KK, QK, g, b, use_triton=self.use_triton
             )
-            diff_A = cs_prev.unsqueeze(-1) - cs.unsqueeze(-2)
-            decay_A = torch.exp(diff_A.masked_fill(~tril_strict, 0.0)).masked_fill(~tril_strict, 0.0)
-            del diff_A, tril_strict
-            L = torch.eye(C, device=K.device, dtype=torch.float32) + (
-                b.unsqueeze(-1) * decay_A * KK.float()
-            )
-            del decay_A, KK
+            del KK, QK
 
+            # Solve [U, W] = T_inv @ [b*V, b*G_prev*K] via 1 batched Tensor Core GEMM
             rhs = torch.cat(
-                [b.unsqueeze(-1) * V.float(), (b * G_prev).unsqueeze(-1) * K.float()], dim=-1
+                [
+                    (b.unsqueeze(-1) * V.float()).to(orig_dtype),
+                    ((b * G_prev).unsqueeze(-1) * K.float()).to(orig_dtype),
+                ],
+                dim=-1,
             )
             del V, b, G_prev
-            sol = torch.linalg.solve_triangular(L, rhs, upper=False, unitriangular=True)
-            del L, rhs
-            U_f, W_f = sol.split([d, 2 * d], dim=-1)
-            U = U_f.to(orig_dtype)
-            W = W_f.to(orig_dtype)
-            del sol, U_f, W_f
-
-            tril_incl = torch.tril(
-                torch.ones(C, C, device=K.device, dtype=torch.bool), diagonal=0
-            )
-            diff_M = cs.unsqueeze(-1) - cs.unsqueeze(-2)
-            decay_M = torch.exp(diff_M.masked_fill(~tril_incl, 0.0)).masked_fill(~tril_incl, 0.0)
-            del diff_M, tril_incl
-            M = (decay_M * QK.float()).to(orig_dtype)
-            del decay_M, QK
+            U, W = torch.matmul(T_inv, rhs).split([d, 2 * d], dim=-1)
+            del T_inv, rhs
 
             GQ = (G.unsqueeze(-1) * Q.float()).to(orig_dtype)
             del Q
-
-            d_end = torch.exp(cs[..., -1:] - cs)
             K_end = (d_end.unsqueeze(-1) * K.float()).transpose(-1, -2).to(orig_dtype)
-            G_end = G[..., -1]
-            del cs, cs_prev, d_end, G, K
+            del d_end, G, K
 
+            # Fused Triton inter-chunk recurrence (1 launch!)
             S0 = torch.cat([S_re.float(), S_im.float()], dim=2)
             Y, S = delta_chunk_recurrence(
                 U, W, GQ, M, K_end, G_end, S0, use_triton=self.use_triton
