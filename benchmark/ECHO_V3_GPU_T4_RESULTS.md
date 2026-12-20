@@ -7,21 +7,24 @@
 
 ---
 
-## 1. Treino Param-Matched 3-Way no TinyStories (`32.8M` tokens, `T=512`)
+## 1. Treino Param-Matched 4-Way no TinyStories (`32.8M` tokens, `T=512`)
 
 | Modelo | Arquitetura | Parâmetros | Best Val Loss | Melhor PPL | Final Val (`PPL`) | Throughput (`T=512`) | Peak VRAM (`T=512`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Echo v3 ($O(n)$)** | Holographic Delta (`perm=1`), LayerNorm + GELU (PyTorch puro) | `31,754,952` (`d=384`) | **`1.966`** | **`7.14`** | **`1.966` (`7.14`)** | `16,447 tok/s` | `9,008 MB` |
-| **Modern Transformer ($O(n^2)$)** | **RoPE + FlashAttention/SDPA + RMSNorm + SwiGLU** | `31,197,672` (`d=396`) | **`1.965`** | **`7.14`** | `2.026` (`7.58`) | `23,557 tok/s` | `7,189 MB` |
+| 🏆 **Echo v3+ ($O(n)$)** | **Holographic Delta (`perm=1`) + RMSNorm + SwiGLU (`--compile`)** | `31,738,440` (`d=384`) | **`1.933`** | **`6.91`** | **`1.933` (`6.91`)** | **`25,311 tok/s`** | **`5,991 MB`** |
+| **Modern Transformer ($O(n^2)$)** | **RoPE + FlashAttention/SDPA + RMSNorm + SwiGLU** | `31,197,672` (`d=396`) | `1.965` | `7.14` | `2.026` (`7.58`) | `23,557 tok/s` | `7,189 MB` |
+| **Echo v3 ($O(n)$)** | Holographic Delta (`perm=1`), LayerNorm + GELU (sem compile) | `31,754,952` (`d=384`) | `1.966` | `7.14` | `1.966` (`7.14`) | `16,447 tok/s` | `9,008 MB` |
 | **Transformer Clássico ($O(n^2)$)** | Learned Pos + Atenção Manual + LayerNorm + GELU | `31,426,956` (`d=396`) | `2.110` | `8.25` | `2.153` (`8.61`) | `29,088 tok/s` | `7,022 MB` |
 
-### Curvas Comparativas 3-Way (`Val Loss` e `NIAH In-Context`)
+### Curvas Comparativas 4-Way (`Val Loss` e `NIAH In-Context`)
 
-![Echo v3 vs Classic vs Modern Transformer T4 3-Way](colab_t4_3way.png)
+![Echo v3+ vs Echo v3 vs Classic vs Modern Transformer T4 4-Way](colab_t4_4way.png)
 
-**Principais achados do treino 3-way:**
-- **Empate técnico em melhor PPL (`7.14` vs `7.14`) contra um Transformer moderno estilo Llama (RoPE + FlashAttention + RMSNorm + SwiGLU)** — e o Echo v3 ainda convergiu mais rápido em toda a primeira metade do treino (`step 200: 3.151 vs 3.516`; `step 400: 2.605 vs 2.848`), terminou melhor no passo final (`1.966` vs `2.026`) e **nem usou `RMSNorm + SwiGLU`**.
-- **Superou com folga o Transformer Clássico** (`PPL 7.14` vs `8.25`, `-13.5%` PPL).
+**Principais achados do treino 4-way:**
+- **Echo v3+ (`RMSNorm + SwiGLU` + `memory_efficient` + `torch.compile`) venceu o Modern Transformer estilo Llama em TODAS as 3 frentes simultaneamente no próprio `T=512`:**
+  1. **Qualidade:** **`PPL = 6.91`** (`Val 1.933`) vs. `PPL = 7.14` (`Val 1.965`, final `2.026`/`7.58`) — único modelo a quebrar a barreira de **`PPL < 7.0`**!
+  2. **VRAM de treino:** **`5,991 MB`** vs. `7,189 MB` (**`-1.2 GB` / `-16.7%` menos VRAM** que o FlashAttention/SDPA!).
+  3. **Velocidade de treino:** **`25,311 tok/s`** vs. `23,557 tok/s` (**`+7.4%` mais rápido**!).
 
 ---
 

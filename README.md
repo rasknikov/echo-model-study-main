@@ -6,15 +6,16 @@ Estudo experimental e implementação em PyTorch de uma arquitetura de modelo de
 
 ## 1. Resumo dos Resultados (Destaques)
 
-### Treino Param-Matched em GPU T4 (`TinyStories`, GPT-2 BPE 50K, `32.8M` tokens, ~`31.5M` params)
+### Treino Param-Matched 4-Way em GPU T4 (`TinyStories`, GPT-2 BPE 50K, `32.8M` tokens, ~`31.5M` params)
 
-| Modelo | Arquitetura | Parâmetros | Best Val Loss | Melhor PPL | Final Val (`PPL`) |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| **Echo v3 ($O(n)$)** | Holographic Delta (`perm=1`), LayerNorm + GELU (PyTorch puro) | `31.75M` | **`1.966`** | **`7.14`** | **`1.966` (`7.14`)** |
-| **Modern Transformer ($O(n^2)$)** | **RoPE + FlashAttention/SDPA + RMSNorm + SwiGLU** | `31.20M` | **`1.965`** | **`7.14`** | `2.026` (`7.58`) |
-| **Transformer Clássico ($O(n^2)$)** | Learned Pos + Atenção Manual + LayerNorm + GELU | `31.43M` | `2.110` | `8.25` | `2.153` (`8.61`) |
+| Modelo | Arquitetura | Parâmetros | Best Val Loss | Melhor PPL | Throughput (`T=512`) | Peak VRAM (`T=512`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| 🏆 **Echo v3+ ($O(n)$)** | **Holographic Delta + RMSNorm + SwiGLU (`--compile`)** | `31.74M` | **`1.933`** | **`6.91`** | **`25,311 tok/s`** | **`5,991 MB`** |
+| **Modern Transformer ($O(n^2)$)** | **RoPE + FlashAttention/SDPA + RMSNorm + SwiGLU** | `31.20M` | `1.965` | `7.14` | `23,557 tok/s` | `7,189 MB` |
+| **Echo v3 ($O(n)$)** | Holographic Delta, LayerNorm + GELU (sem compile) | `31.75M` | `1.966` | `7.14` | `16,447 tok/s` | `9,008 MB` |
+| **Transformer Clássico ($O(n^2)$)** | Learned Pos + Atenção Manual + LayerNorm + GELU | `31.43M` | `2.110` | `8.25` | `29,088 tok/s` | `7,022 MB` |
 
-![Echo v3 vs Classic vs Modern Transformer T4 3-Way](benchmark/colab_t4_3way.png)
+![Echo v3+ vs Echo v3 vs Classic vs Modern Transformer T4 4-Way](benchmark/colab_t4_4way.png)
 
 ### Extrapolação Zero-Shot em Texto Real (`TinyStories`, treinado apenas em `T = 512`)
 
