@@ -221,6 +221,7 @@ class _TritonDeltaChunkRecurrence(torch.autograd.Function):
             else torch.empty((1,), device=U.device, dtype=U.dtype)
         )
 
+        stages = 1 if U.dtype == torch.float32 else 2
         grid = (BH, triton.cdiv(d, BLOCK_V))
         _delta_chunk_fwd_kernel[grid](
             U, W, GQ, M, K_end, G_end, S0,
@@ -229,7 +230,7 @@ class _TritonDeltaChunkRecurrence(torch.autograd.Function):
             BLOCK_V=BLOCK_V,
             SAVE_S_HIST=need_bwd,
             num_warps=4,
-            num_stages=2,
+            num_stages=stages,
         )
 
         if need_bwd:
@@ -254,6 +255,7 @@ class _TritonDeltaChunkRecurrence(torch.autograd.Function):
         dS_out = torch.empty((B, H, N, D2, d), device=U.device, dtype=U.dtype)
         dS0 = torch.empty((B, H, D2, d), device=U.device, dtype=torch.float32)
 
+        stages = 1 if U.dtype == torch.float32 else 2
         grid = (BH, triton.cdiv(d, BLOCK_V))
         _delta_chunk_bwd_kernel[grid](
             W, GQ, M, K_end, G_end, dY, dS_final,
@@ -261,7 +263,7 @@ class _TritonDeltaChunkRecurrence(torch.autograd.Function):
             N=N, C=C, D2=D2, D=d,
             BLOCK_V=BLOCK_V,
             num_warps=4,
-            num_stages=2,
+            num_stages=stages,
         )
 
         # 5 batched cuBLAS Tensor Core GEMMs in parallel across all N chunks
