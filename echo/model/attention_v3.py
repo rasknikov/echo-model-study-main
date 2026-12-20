@@ -30,7 +30,7 @@ class EchoV3HolographicDeltaAttention(nn.Module):
         conv_kernel: int = 2,
         chunk_size: int = 32,
         memory_efficient: bool = True,
-        window_chunks: int = 4,
+        window_chunks: int = 8,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -343,32 +343,33 @@ class EchoV3HolographicDeltaAttention(nn.Module):
             and use_chunkwise
         )
 
-        # Windowed Chunk Streaming: process at most `window_chunks * chunk_size` tokens
-        # at a time, carrying only the compact O(1) boundary state (S_re, S_im, conv_state).
-        # Caps WY intermediate VRAM to O(window_chunks) regardless of sequence length T!
-        window_tokens = self.window_chunks * self.chunk_size
-        if use_chunkwise and self.memory_efficient and T > window_tokens:
+        # Windowed Chunk Streaming: cap WY peak memory to `window_chunks` chunks
+        # at a time (e.g. 8 * 64 = 512 tokens), keeping attention VRAM O(1) in T
+        # during both forward and backward!
+        win_len = self.window_chunks * self.chunk_size
+        if self.memory_efficient and use_chunkwise and T > win_len:
             outs = []
-            for start in range(0, T, window_tokens):
-                x_w = x[:, start : start + window_tokens]
+            cur_s_re, cur_s_im, cur_conv = S_re, S_im, conv_state
+            for start in range(0, T, win_len):
+                x_w = x[:, start : start + win_len, :]
                 if use_ckpt:
-                    out_w, S_re, S_im, conv_state = grad_checkpoint(
+                    out_w, cur_s_re, cur_s_im, cur_conv = grad_checkpoint(
                         self._forward_core,
                         x_w,
-                        S_re,
-                        S_im,
-                        conv_state,
+                        cur_s_re,
+                        cur_s_im,
+                        cur_conv,
                         True,
                         use_reentrant=False,
                     )
                 else:
-                    out_w, S_re, S_im, conv_state = self._forward_core(
-                        x_w, S_re, S_im, conv_state, True
+                    out_w, cur_s_re, cur_s_im, cur_conv = self._forward_core(
+                        x_w, cur_s_re, cur_s_im, cur_conv, True
                     )
                 outs.append(out_w)
             out = torch.cat(outs, dim=1)
             if return_state:
-                return out, (S_re, S_im, conv_state)
+                return out, (cur_s_re, cur_s_im, cur_conv)
             return out
 
         if use_ckpt and not return_state:

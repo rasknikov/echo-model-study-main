@@ -146,38 +146,36 @@ def test_amp_bfloat16_autocast_smoke():
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
 
 
-def test_windowed_chunk_streaming_exact_equivalence():
+def test_windowed_chunk_streaming_matches_recurrent_and_gradients():
     torch.manual_seed(9)
+    # win_len = 2 * 8 = 16; T = 50 crosses 4 windows including a non-multiple tail
     attn_rec = EchoV3HolographicDeltaAttention(
-        dim=32, num_heads=4, permanent_heads=1, chunk_size=16, window_chunks=2, memory_efficient=True
+        dim=32, num_heads=4, permanent_heads=1, chunk_size=8, window_chunks=2, memory_efficient=False
     )
     attn_win = EchoV3HolographicDeltaAttention(
-        dim=32, num_heads=4, permanent_heads=1, chunk_size=16, window_chunks=2, memory_efficient=True
+        dim=32, num_heads=4, permanent_heads=1, chunk_size=8, window_chunks=2, memory_efficient=True
     )
     attn_win.load_state_dict(attn_rec.state_dict())
 
-    # T=110 crosses 4 streaming windows (window_tokens=32) with partial last window
-    x_rec = torch.randn(2, 110, 32, requires_grad=True)
+    x_rec = torch.randn(2, 50, 32, requires_grad=True)
     x_win = x_rec.detach().clone().requires_grad_(True)
 
-    y_rec, (sr_r, si_r, c_r) = attn_rec(x_rec, return_state=True, use_chunkwise=False)
-    y_win, (sr_w, si_w, c_w) = attn_win(x_win, return_state=True, use_chunkwise=True)
+    y_rec, (sr_rec, si_rec, c_rec) = attn_rec(x_rec, return_state=True, use_chunkwise=False)
+    y_win, (sr_win, si_win, c_win) = attn_win(x_win, return_state=True, use_chunkwise=True)
 
-    assert torch.allclose(y_rec, y_win, atol=1e-4, rtol=1e-4), (
-        f"Windowed out mismatch: {(y_rec - y_win).abs().max().item():.2e}"
-    )
-    assert torch.allclose(sr_r, sr_w, atol=1e-4, rtol=1e-4)
-    assert torch.allclose(si_r, si_w, atol=1e-4, rtol=1e-4)
-    assert torch.allclose(c_r, c_w, atol=1e-6)
+    assert torch.allclose(y_rec, y_win, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(sr_rec, sr_win, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(si_rec, si_win, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(c_rec, c_win, atol=1e-6)
 
     w = torch.randn_like(y_rec)
     (y_rec * w).sum().backward()
     (y_win * w).sum().backward()
 
     assert torch.allclose(x_rec.grad, x_win.grad, atol=1e-4, rtol=1e-4)
-    for (name, pr), (_, pw) in zip(attn_rec.named_parameters(), attn_win.named_parameters()):
-        assert torch.allclose(pr.grad, pw.grad, atol=1e-4, rtol=1e-4), (
-            f"Windowed grad mismatch for {name}: {(pr.grad - pw.grad).abs().max().item():.2e}"
+    for (name, p_rec), (_, p_win) in zip(attn_rec.named_parameters(), attn_win.named_parameters()):
+        assert torch.allclose(p_rec.grad, p_win.grad, atol=1e-4, rtol=1e-4), (
+            f"Windowed grad mismatch for {name}: {(p_rec.grad - p_win.grad).abs().max().item():.2e}"
         )
 
 
@@ -188,5 +186,5 @@ if __name__ == "__main__":
     test_chunkwise_matches_recurrent_gradients()
     test_echo_v3_llm_smoke()
     test_amp_bfloat16_autocast_smoke()
-    test_windowed_chunk_streaming_exact_equivalence()
+    test_windowed_chunk_streaming_matches_recurrent_and_gradients()
     print("ALL ECHO V3 CHUNKWISE TESTS PASSED!")
