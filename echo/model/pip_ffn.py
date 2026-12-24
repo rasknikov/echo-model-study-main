@@ -31,7 +31,7 @@ class PIPFFN(nn.Module):
         variant: str = "pip_modulus",
     ) -> None:
         super().__init__()
-        if variant not in ("pip_energy", "pip_modulus", "pip_phase"):
+        if variant not in ("pip_energy", "pip_modulus", "pip_phase", "pip_sinmod", "pip_silucos", "pip_cosmod"):
             raise ValueError(f"Unknown PIPFFN variant: {variant}")
 
         self.dim = dim
@@ -71,6 +71,13 @@ class PIPFFN(nn.Module):
             im = self.w_im(x)
             energy = re * re + im * im
             h = torch.log1p(energy) - self.tau
+        elif self.variant == "pip_sinmod":
+            # Signed wave phase modulation without squaring: re * sin(im - tau)
+            h = self.w_re(x) * torch.sin(self.w_im(x) - self.tau)
+        elif self.variant == "pip_cosmod":
+            h = self.w_re(x) * torch.cos(self.w_im(x) - self.tau)
+        elif self.variant == "pip_silucos":
+            h = F.silu(self.w_re(x)) * torch.cos(self.w_im(x) - self.tau)
         else:  # pip_modulus
             re = self.w_re(x)
             im = self.w_im(x)

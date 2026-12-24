@@ -41,12 +41,24 @@ Todas rodaram dentro do mesmo backbone (`EchoV3HolographicDeltaAttention`, `dim=
 
 ---
 
-## 3. Análise & Veredito Científico
+## 3. Rodada 2 — Removendo a Elevação ao Quadrado (Interferência de Fase com Sinal `+/-`)
 
-1. **Prova de conceito validada:** Um modelo **100% ondulatório/Echo** (sem perceptron clássico na atenção nem na FFN) funciona de verdade em linguagem natural e memória longa:
-   - **`PIP-Energy` superou a FFN GELU clássica** em Shakespeare (`PPL 7.27` vs `7.42`, mais rápido em CPU).
-   - **`PIP-Modulus` empatou com o SwiGLU em `95.3%`** na extrapolação NIAH `32×` (`T = 2.048`).
-   - Até o **`PIP-PhasePure`** (sem nenhum peso de amplitude na camada de entrada, apenas ângulos $\theta$) bateu `PPL 7.88` (melhor que o Echo v2 `8.96` e o Transformer `10.77`!).
-2. **Por que o SwiGLU ainda venceu em texto (`7.00` vs `7.27`)?**
-   - Porque $|\Psi(x)|^2 = \text{re}^2 + \text{im}^2$ descarta o **sinal/fase relativa** entre `re` e `im` (é sempre $\ge 0$), enquanto o SwiGLU (`silu(a) * b`) preserva sinal positivo e negativo no produto multiplicativo.
-3. **Decisão:** Manter **SwiGLU** como FFN padrão de produção no Echo v3+/v4, e preservar `echo/model/pip_ffn.py` como experimento documentado e base para futuras pesquisas em redes 100% complexas/ondulatórias (ex.: interferência com fase preservada `re * im` ou `cos(phi) * |Psi|`).
+Testando a hipótese de remover `re² + im²` para preservar interferência construtiva (`+`) e destrutiva (`-`) diretamente na fase (mesmos `250` passos, `input.txt`, `seed=42`, ~`123.7K` params):
+
+| FFN | Equação | Parâmetros | Tempo (CPU) | Val Loss | **Perplexidade (`PPL`)** | vs. SwiGLU (`7.00`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| 🏆 **`PIP-SiLUCos`** | **$\operatorname{SiLU}(\text{re}) \cdot \cos(\text{im} - \tau)$** | `123,760` | `26.3s` | **`1.941`** | **`6.97`** | **Superou o SwiGLU!** ✅ |
+| 🥈 **`PIP-SinMod`** | **$\text{re} \cdot \sin(\text{im} - \tau)$** *(100% onda pura!)* | `123,760` | `25.9s` | **`1.944`** | **`6.99`** | **Superou o SwiGLU!** ✅ |
+| 🥉 **SwiGLU (Campeão v3+)** | $\operatorname{SiLU}(W_g x) \cdot (W_u x)$ | `123,408` | `25.5s` | `1.946` | `7.00` | Referência |
+| **`PIP-Cross`** | $\text{re} \cdot \text{im}$ | `123,760` | `28.9s` | `1.952` | `7.05` | Quase empatou |
+| **`PIP-CosMod`** | $\text{re} \cdot \cos(\text{im} - \tau)$ | `123,760` | **`25.2s`** | `1.962` | `7.12` | Muito melhor que Energy (`7.27`) |
+
+---
+
+## 4. Análise & Veredito Científico
+
+1. **A hipótese de tirar o quadrado foi um acerto em cheio:**
+   - **Todas as 4 variantes sem elevação ao quadrado** (`6.97`, `6.99`, `7.05`, `7.12`) superaram `PIP-Energy` com quadrado (`7.27`) e `GELU` (`7.42`).
+   - **`PIP-SinMod` ($\text{re} \cdot \sin(\text{im} - \tau)$ → `PPL 6.99`)** e **`PIP-SiLUCos` ($\operatorname{SiLU}(\text{re}) \cdot \cos(\text{im} - \tau)$ → `PPL 6.97`)** **superaram o próprio SwiGLU (`7.00`)** com o mesmo orçamento de parâmetros e mesma velocidade!
+   - **Por que `sin(im - tau)` venceu `cos(im - tau)`?** Em torno da inicialização (`im ≈ 0`), $\sin(z) \approx z$ tem derivada máxima ($1$) desde o passo 0, enquanto $\cos(z) \approx 1 - z^2/2$ tem derivada $0$ em $z=0$.
+2. **Próximo passo natural:** validar **`PIP-SinMod` / `PIP-SiLUCos`** em escala maior na GPU T4 (TinyStories, 31.7M params) dentro do **Echo v3+**, podendo tornar o Echo **100% ondulatório (atenção + FFN) e ainda melhor que SwiGLU**!
